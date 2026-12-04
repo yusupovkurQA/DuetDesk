@@ -21,6 +21,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore the benchmark's vendor archive when available
+        uses: actions/cache/restore@v4
+        with:
+          path: .qa-cache/usbmmidd_v2.zip
+          key: qa-amyuni-629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51
+          enableCrossOsArchive: true
       - name: Download the published installer and verify its checksum
         shell: pwsh
         env:
@@ -39,6 +45,9 @@ jobs:
           RELEASE: ${{ inputs.tag }}
         run: |
           $current = Join-Path $env:RUNNER_TEMP 'DuetDesk-Setup-x64.msi'
+          if (Test-Path -LiteralPath '.qa-cache/usbmmidd_v2.zip') {
+            $env:DUET_TEST_DRIVER_ZIP = (Get-Item -LiteralPath '.qa-cache/usbmmidd_v2.zip').FullName
+          }
           $baseline = @{
             'v1.1.0' = @('1.0.0','280CDB3CC9331A4EF54D9220607C766AC66F433DF3358495EBE5DEA6BCEDB5CD')
             'v1.2.0' = @('1.1.0','A6F21F70E085CF0BFC3F76B8DDF82240AFAC06A056D06A149BB76CC804D9EF82')

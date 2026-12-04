@@ -158,6 +158,15 @@ function Test-VirtualDisplay {
         return
     }
     try {
+        if ($hosted -and $env:DUET_TEST_DRIVER_ZIP) {
+            # One-screen tests above have already run without the optional driver. Preload
+            # only the original archive. The installed helper still verifies and installs it.
+            if ((Get-FileHash -LiteralPath $env:DUET_TEST_DRIVER_ZIP).Hash -ne '629B51E9944762BAE73948171C65D09A79595CF4C771A82EBC003FBBA5B24F51') {
+                throw 'Unexpected optional driver archive.'
+            }
+            [void][IO.Directory]::CreateDirectory($driverCache)
+            Copy-Item -LiteralPath $env:DUET_TEST_DRIVER_ZIP -Destination (Join-Path $driverCache 'usbmmidd_v2.zip')
+        }
         Invoke-DisplayCommand '--prepare-display'
         $after = @(Measure-Desktops)
         if ($after.Count -ne 2) { throw "Expected 2 separate desktops, got $($after -join ';')" }
@@ -167,7 +176,10 @@ function Test-VirtualDisplay {
         if ($hosted -and $version -ge [version]'1.5') {
             & (Join-Path $PSScriptRoot 'Test-AdaptiveDisplay.ps1') -CurrentExe $exe -HostScreens 2
         }
-        if ($version -ge [version]'1.7') { & (Join-Path $PSScriptRoot 'Test-DisplayDetail.ps1') -CurrentExe $exe }
+        if ($version -ge [version]'1.7') {
+            & (Join-Path $PSScriptRoot 'Test-DisplayDetail.ps1') -CurrentExe $exe
+            & (Join-Path $PSScriptRoot 'Test-DesktopPixelCodec.ps1') -CurrentExe $exe
+        }
         if ($PreviousMsi) { & (Join-Path $PSScriptRoot 'Test-DisplayLatency.ps1') -PreviousMsi $PreviousMsi -CurrentExe $exe }
     } finally {
         if (Test-Path -LiteralPath (Join-Path $driverCache 'owned-device.txt')) {
