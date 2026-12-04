@@ -32,8 +32,9 @@ foreach ($order in $orders) {
     foreach ($slot in $order.ToCharArray()) {
         $app = if ($slot -eq 'A') { $oldExe.FullName } else { $current.FullName }
         $pass = "$order-$slot"
-        $choice = if ($slot -eq 'C') { @('--duplex') } else { @() }
-        & $test $app $pass @choice | ForEach-Object {
+        $arguments = @($app,$pass)
+        if ($slot -eq 'C') { $arguments += '--duplex' }
+        & $test @arguments | ForEach-Object {
             if ($_.StartsWith('PIXEL SAMPLE ')) {
                 if ($_ -notmatch 'version=(\S+) pass=(\S+) mode=(\S+) elapsed_ms=([0-9.]+)$') { throw 'Malformed pixel sample.' }
                 $samples += [pscustomobject]@{Version=$matches[1]; Pass=$matches[2]; Configuration=$slot; Mode=$matches[3];
