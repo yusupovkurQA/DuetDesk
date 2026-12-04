@@ -945,7 +945,15 @@ internal static class DisplayLatency
                         } finally { if(probe!=null) view.Invoke(new MethodInvoker(probe.Dispose)); }
                     }
                 } catch(Exception e) { failure=e; }
-                finally { dispatch.BeginInvoke(new MethodInvoker(Application.ExitThread)); }
+                finally { dispatch.BeginInvoke(new MethodInvoker(delegate {
+                    // Stop the normal window/capture sessions while the UI still pumps and the
+                    // relay is live. Dispose must not race an unsolicited transport shutdown.
+                    try {
+                        v.GetMethod("Stop",Instance).Invoke(viewer,null);
+                        h.GetMethod("Stop",Instance).Invoke(host,null);
+                    } catch(Exception e) { if(failure==null) failure=e; }
+                    finally { Application.ExitThread(); }
+                })); }
             }) { IsBackground=true };
             observe.Start();
             Application.Run();

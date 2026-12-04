@@ -89,7 +89,12 @@ foreach ($order in $orders) {
         if ($samples.Count -gt $before) {
             $samples.GetRange($before, $samples.Count-$before) | Export-Csv -LiteralPath $raw -NoTypeInformation -Append:($before -gt 0) -Encoding utf8
         }
-        if ($exitCode) { throw "Screen-to-screen latency benchmark failed in pass $order for $app." }
+        if ($exitCode) {
+            $events = Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=(Get-Date).AddMinutes(-4);
+                Id=1000,1001,1026} -ErrorAction SilentlyContinue
+            $events | Where-Object Message -Match 'DisplayLatency|DuetDesk' | Select-Object -First 4 TimeCreated,Id,Message | Out-Host
+            throw "Screen-to-screen benchmark exit $exitCode in pass $pass for $app."
+        }
     }
 }
 $nModes = if ($Workload -eq 'motion') {3} elseif ($Workload) {2} elseif ($ClicksOnly) {1} else {4}
