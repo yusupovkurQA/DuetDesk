@@ -1,0 +1,32 @@
+name: Windows installer verification
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to check
+        required: true
+        default: v1.0.0
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download the published installer and verify its checksum
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.tag }}
+        run: |
+          if ($env:RELEASE -notmatch '^v\d+\.\d+\.\d+$') { throw 'Invalid version' }
+          gh release download $env:RELEASE --repo $env:GITHUB_REPOSITORY --dir $env:RUNNER_TEMP --pattern 'DuetDesk-Setup-x64.msi' --pattern 'SHA256SUMS.txt'
+          if ($LASTEXITCODE) {throw 'Could not download release'}
+          $expected = ((Get-Content "$env:RUNNER_TEMP/SHA256SUMS.txt" -Raw).Trim() -split '\s+')[0]
+          if ((Get-FileHash "$env:RUNNER_TEMP/DuetDesk-Setup-x64.msi").Hash -ne $expected) { throw 'Checksum mismatch' }
+      - name: Install, start and uninstall on a disposable Windows VM
+        shell: pwsh
+        run: ./tests/InstallSmoke.ps1 -Msi "$env:RUNNER_TEMP/DuetDesk-Setup-x64.msi" -TryVirtualDisplay

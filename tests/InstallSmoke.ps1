@@ -1,0 +1,177 @@
+# Run on a clean disposable Windows x64 VM from an elevated 64-bit PowerShell.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$Msi,
+    [switch]$TryVirtualDisplay
+)
+$ErrorActionPreference = 'Stop'
+$package = (Get-Item -LiteralPath $Msi).FullName
+$exe = Join-Path $env:ProgramFiles 'DuetDesk\DuetDesk.exe'
+$link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'DuetDesk.lnk'
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not [Environment]::Is64BitProcess -or -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'The smoke test requires an elevated 64-bit PowerShell on a disposable VM.'
+}
+function Get-DuetRule {
+    Get-NetFirewallRule -PolicyStore PersistentStore -DisplayName 'DuetDesk*' -ErrorAction SilentlyContinue
+}
+function Get-DuetRegistration {
+    Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -eq 'DuetDesk' }
+}
+if ((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $link) -or (Get-DuetRegistration) -or (Get-DuetRule)) {
+    throw 'A prior DuetDesk install, shortcut or firewall rule already exists. Use a fresh VM.'
+}
+$logs = Join-Path ([IO.Path]::GetTempPath()) ('DuetDesk-msi-' + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($logs)
+Write-Host "MSI diagnostics: $logs"
+
+function Invoke-Package([string]$operation, [string]$logName) {
+    $argsText = "$operation ""$package"" /qn /norestart /l*v ""$(Join-Path $logs $logName)"""
+    $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $argsText -WindowStyle Hidden -PassThru -Wait
+    try {
+        if ($process.ExitCode -notin 0,3010) {
+            Get-Content -LiteralPath (Join-Path $logs $logName) -Tail 35 | Out-Host
+            throw "msiexec $operation exited $($process.ExitCode)"
+        }
+    } finally { $process.Dispose() }
+}
+
+function Test-NetworkRule {
+    $rules = @(Get-DuetRule)
+    if ($rules.Count -ne 1) { throw "Expected one firewall rule, got $($rules.Count)" }
+    $r = $rules[0]
+    $port = $r | Get-NetFirewallPortFilter
+    $address = $r | Get-NetFirewallAddressFilter
+    $program = [Environment]::ExpandEnvironmentVariables(($r | Get-NetFirewallApplicationFilter).Program)
+    if ($r.Enabled -ne 'True' -or $r.Direction -ne 'Inbound' -or $r.Action -ne 'Allow' -or
+        $r.Profile -ne 'Private' -or $port.Protocol -notin 'TCP','6' -or @($port.LocalPort) -join ',' -ne '45732' -or
+        @($address.RemoteAddress) -join ',' -ne 'LocalSubnet' -or $program -ne $exe) {
+        throw "Unexpected firewall rule: enabled=$($r.Enabled), direction=$($r.Direction), action=$($r.Action), profile=$($r.Profile), program=$program, protocol=$($port.Protocol), port=$($port.LocalPort), remote=$($address.RemoteAddress)"
+    }
+}
+
+function Measure-Desktops {
+    # EnumDisplayMonitors is fresh on each call even without a WinForms message pump.
+    if (-not ('DuetSmoke.Displays' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+namespace DuetSmoke {
+    public static class Displays {
+        [StructLayout(LayoutKind.Sequential)] struct Area { public int Left,Top,Right,Bottom; }
+        delegate bool Monitor(IntPtr m, IntPtr dc, ref Area r, IntPtr data);
+        [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr rect, Monitor cb, IntPtr data);
+        public static string[] Capture() {
+            var areas = new List<Area>();
+            Monitor add = delegate(IntPtr m,IntPtr dc,ref Area r,IntPtr data) {
+                if (r.Right <= r.Left || r.Bottom <= r.Top) return true;
+                foreach (Area a in areas) if (a.Left < r.Right && r.Left < a.Right && a.Top < r.Bottom && r.Top < a.Bottom) return true;
+                areas.Add(r); return true;
+            };
+            if (!EnumDisplayMonitors(IntPtr.Zero,IntPtr.Zero,add,IntPtr.Zero)) throw new InvalidOperationException("EnumDisplayMonitors failed");
+            return areas.ConvertAll(a => a.Left+","+a.Top+".."+a.Right+","+a.Bottom).ToArray();
+        }
+    }
+}
+'@
+    }
+    [DuetSmoke.Displays]::Capture()
+}
+
+function Invoke-DisplayCommand([string]$mode) {
+    $proc = Start-Process -FilePath $exe -ArgumentList $mode -WindowStyle Hidden -PassThru
+    try {
+        if (!$proc.WaitForExit(60000)) {
+            $proc.Refresh()
+            $dialog = $proc.MainWindowTitle
+            $proc.Kill()
+            [void]$proc.WaitForExit(5000)
+            throw "$mode exceeded 60 seconds; window title: $dialog"
+        }
+        if ($proc.ExitCode -ne 0) { throw "$mode returned $($proc.ExitCode)" }
+    } finally { $proc.Dispose() }
+}
+function Test-VirtualDisplay {
+    $before = @(Measure-Desktops)
+    $sid = (Get-Process -Id $PID).SessionId
+    $cache = Join-Path $env:ProgramFiles 'DuetDesk-Drivers\Amyuni-v2'
+    $idFilter = "SELECT PNPDeviceID, HardwareID FROM Win32_PnPEntity WHERE Present=True AND ClassGuid='{4d36e968-e325-11ce-bfc1-08002be10318}'"
+    $existing = @(Get-CimInstance -Query $idFilter | Where-Object { $_.HardwareID -contains 'usbmmidd' })
+    if ($before.Count -ne 1 -or $sid -eq 0 -or $env:SESSIONNAME -like 'RDP-*' -or
+        $existing.Count -gt 0 -or (Test-Path -LiteralPath $cache)) {
+        Write-Host "DISPLAY SKIP: needs a fresh single-screen console; session=$sid, name=$env:SESSIONNAME, desktops=$($before -join ';'), existing adapters=$($existing.Count)"
+        return
+    }
+    try {
+        Invoke-DisplayCommand '--prepare-display'
+        $after = @(Measure-Desktops)
+        if ($after.Count -ne 2) { throw "Expected 2 separate desktops, got $($after -join ';')" }
+        Invoke-DisplayCommand '--prepare-display'
+        if (@(Measure-Desktops).Count -ne 2) { throw 'Repeated prepare changed the number of displays.' }
+    } finally {
+        if (Test-Path -LiteralPath (Join-Path $cache 'owned-device.txt')) {
+            Invoke-DisplayCommand '--remove-display'
+        }
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(12)
+    do {
+        $end = @(Measure-Desktops)
+        $devices = @(Get-CimInstance -Query $idFilter | Where-Object { $_.HardwareID -contains 'usbmmidd' })
+        if ($end.Count -eq 1 -and $devices.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if ($end.Count -ne 1 -or $devices.Count -gt 0) { throw 'Owned virtual adapter or second desktop remained after removal.' }
+    Write-Host "DISPLAY PASS: $($before -join ';') -> $($after -join ';') -> $($end -join ';')"
+}
+
+$installed = $false
+$ui = $null
+$displayFailure = $null
+try {
+    Invoke-Package '/i' 'install.log'
+    $installed = $true
+    if (!(Test-Path -LiteralPath $exe) -or !(Test-Path -LiteralPath $link)) { throw 'Missing executable or all-users Start Menu shortcut.' }
+    $registration = @(Get-DuetRegistration)
+    if ($registration.Count -ne 1) { throw 'Unexpected Add/Remove Programs registration.' }
+    $version = [Version](Get-Item -LiteralPath $exe).VersionInfo.FileVersion
+    if ($version.Major -lt 1 -or $version.ToString(3) -ne $registration[0].DisplayVersion) {
+        throw "Installed executable version $version does not match product $($registration[0].DisplayVersion)"
+    }
+    Test-NetworkRule
+    $ui = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
+    if (!$ui.WaitForInputIdle(15000)) { throw 'Application did not reach the Windows message loop.' }
+    Start-Sleep -Seconds 1
+    if ($ui.HasExited) { throw "Application exited early: $($ui.ExitCode)" }
+    $listeners = @(Get-NetTCPConnection -State Listen -OwningProcess $ui.Id -ErrorAction SilentlyContinue)
+    if ($listeners.Count) { throw "Application opened a listener before hosting was requested: $($listeners.LocalPort)" }
+    if ($TryVirtualDisplay) {
+        try { Test-VirtualDisplay }
+        catch {
+            $displayFailure = $_.Exception.Message
+            Write-Host "DISPLAY UNVERIFIED: $displayFailure"
+            Get-Content "$env:SystemRoot\INF\setupapi.dev.log" -Tail 180 -ErrorAction SilentlyContinue |
+                Select-String -Pattern 'usbmm|!!!' | Select-Object -Last 12 | Out-Host
+        }
+    } else { Write-Host 'DISPLAY SKIP: opt in with -TryVirtualDisplay on a clean single-screen VM.' }
+} finally {
+    if ($ui) {
+        if (!$ui.HasExited) {
+            [void]$ui.CloseMainWindow()
+            if (!$ui.WaitForExit(3000)) { $ui.Kill(); $ui.WaitForExit() }
+        }
+        $ui.Dispose()
+    }
+    if ($installed -or (Get-DuetRegistration)) {
+        Invoke-Package '/x' 'uninstall.log'
+        if ((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $link) -or (Get-DuetRegistration) -or (Get-DuetRule)) {
+            throw 'Uninstall left the executable, shortcut, firewall rule or product registration.'
+        }
+    }
+}
+Write-Host 'BASIC PASS: machine-wide install, shortcut, version, private local-subnet firewall rule, idle GUI, uninstall and cleanup.'
+if ($displayFailure) {
+    if ((Get-CimInstance Win32_OperatingSystem).ProductType -eq 1) { throw "Virtual display test failed on client Windows: $displayFailure" }
+    Write-Host 'DISPLAY RESULT: unavailable on this Windows Server runner; check separately on Windows 11.'
+}
