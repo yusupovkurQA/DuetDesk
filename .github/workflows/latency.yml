@@ -17,7 +17,7 @@ on:
         description: High resolution motion or keyboard and mouse regression
         required: false
         type: choice
-        options: [legacy, motion, input]
+        options: [legacy, motion, input, source, quick, scroll60]
         default: legacy
 permissions:
   contents: read
@@ -96,7 +96,7 @@ jobs:
           $app = (Get-ChildItem -LiteralPath $dir -Filter 'DuetDesk.exe' -Recurse | Select-Object -First 1).FullName
           if (!$app) { throw 'Missing candidate executable.' }
           $options = @{}
-          if ($env:WORKLOAD -in 'motion','input') { $options.Workload = $env:WORKLOAD }
+          if ($env:WORKLOAD -in 'motion','input','source','quick','scroll60') { $options.Workload = $env:WORKLOAD }
           if ($env:RELEASE -ne 'v1.6.0' -and $options.Workload) {
             $options.MiddleMsi = Fetch 'v1.6.0' '49EA1A2A7728A7CE2447A791E8CB6F15A3FF786F8ED6E3F4C2903010494FF038'
           }
@@ -113,3 +113,4 @@ jobs:
             ${{ runner.temp }}/DuetDesk-pixel-samples.csv
             ${{ runner.temp }}/DuetDesk-display-latency.csv
             ${{ runner.temp }}/DuetDesk-presented-static
+            ${{ runner.temp }}/DuetDesk-source-capacity.txt

@@ -4,7 +4,7 @@ param(
     [switch]$DuplexComparison,
     [switch]$ClicksOnly,
     [switch]$PrepareDisplays,
-    [ValidateSet('motion','input')][string]$Workload,
+    [ValidateSet('motion','input','source','quick','scroll60')][string]$Workload,
     [string]$MiddleMsi
 )
 $ErrorActionPreference = 'Stop'
@@ -47,6 +47,11 @@ $current = Get-Item -LiteralPath $CurrentExe
 if ($PrepareDisplays) {
     & $test $current.FullName --prepare-fixture
     if ($LASTEXITCODE) { throw 'Could not provide two extended Windows surfaces.' }
+}
+if ($Workload -eq 'source') {
+    & $test $current.FullName --source-capacity | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'DuetDesk-source-capacity.txt')
+    if ($LASTEXITCODE) {throw 'Unsuccessful source capacity measurement.'}
+    return
 }
 $previousVersion = [version]$oldExe.VersionInfo.FileVersion
 $currentVersion = [version]$current.VersionInfo.FileVersion

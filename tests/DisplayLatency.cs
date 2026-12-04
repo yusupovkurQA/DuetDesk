@@ -492,15 +492,25 @@ internal static class DisplayLatency
         internal string Method = "GDI";
         internal long Timestamp;
         internal int Skipped;
+        IntPtr rawRow;
+        internal int BgrFrame(IntPtr pixels,int stride,Scene scene,out bool coherent)
+        {
+            rawRow=IntPtr.Add(pixels,stride*ProbeY(source.Height));
+            try { return Decode(scene,out coherent); } finally { rawRow=IntPtr.Zero; }
+        }
         Color Pixel(int x)
         {
+            if(rawRow!=IntPtr.Zero) {
+                int pos=X(x)*3;
+                return Color.FromArgb(Marshal.ReadByte(rawRow,pos+2),Marshal.ReadByte(rawRow,pos+1),Marshal.ReadByte(rawRow,pos));
+            }
             if(offset<0) return line.GetPixel(X(x),0);
             int i=(offset+X(x))*4;
             return Color.FromArgb(rows[i+2],rows[i+1],rows[i]);
         }
         int X(int sourceX) { return Coordinate(sourceX,source.Width,dest.Width); }
         int Y(int sourceY) { return Coordinate(sourceY,source.Height,dest.Height); }
-        internal Observer(Rectangle display, Size source)
+        internal Observer(Rectangle display, Size source,bool compositor=true)
         {
             this.source=source;
             double scale=Math.Min((double)display.Width/source.Width,(double)display.Height/source.Height);
@@ -508,7 +518,7 @@ internal static class DisplayLatency
             dest=new Rectangle(display.Left+(display.Width-w)/2,display.Top+(display.Height-h)/2,w,h);
             line=new Bitmap(w,1);
             graphics=Graphics.FromImage(line);
-            if(Environment.GetEnvironmentVariable("DUET_QA_HIGH_RESOLUTION")=="1") {
+            if(compositor && Environment.GetEnvironmentVariable("DUET_QA_HIGH_RESOLUTION")=="1") {
                 int top=dest.Top-display.Top;
                 var footer=Footer(source);
                 for(int method=1;method<=2;method++) {
@@ -964,6 +974,80 @@ internal static class DisplayLatency
         }
     }
 
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint dx,uint dy,int data,UIntPtr extra);
+    static void SourceCapacity(string app)
+    {
+        var release=Assembly.LoadFile(Path.GetFullPath(app));
+        var type=release.GetType("DuetDesk.HostEngine+MonitorFrame",true);
+        var capture=type.GetMethod("Capture",Instance,null,new[]{typeof(int)},null);
+        var bounds=Screen.PrimaryScreen.Bounds;
+        using(var desktop=new SourceDesktop(bounds)) {
+            foreach(int rate in new[]{30,60}) {
+                foreach(string path in new[]{"compositor","DXGI","GDI","GDI","DXGI","compositor"}) {
+                    using(var frame=path=="compositor" ? null : (IDisposable)Activator.CreateInstance(type,Instance,null,
+                            new object[]{bounds,path=="DXGI",bounds.Size},null))
+                    using(var observer=new Observer(bounds,bounds.Size,frame==null)) {
+                        if(frame!=null && (bool)type.GetProperty("HasGpuCapture",Instance).GetValue(frame,null)!=(path=="DXGI")) {
+                            Console.WriteLine("SOURCE CAPACITY unavailable={0} rate={1}",path,rate); continue;
+                        }
+                        var source=desktop.Window;
+                        source.Invoke(new MethodInvoker(delegate {source.Reset(Scene.Scroll);}));
+                        var target=new Point(bounds.Left+bounds.Width/4,bounds.Top+bounds.Height/2);
+                        if(!SetCursorPos(target.X,target.Y) || WindowFromPoint(target)!=source.Handle) throw new IOException("Input outside the source fixture.");
+                        int stride=frame==null ? 0 : (int)type.GetField("stride",Instance).GetValue(frame);
+                        IntPtr pixels=frame==null ? IntPtr.Zero : (IntPtr)type.GetField("pixels",Instance).GetValue(frame);
+                        long[] issued=new long[Changes+1];
+                        var delays=new List<double>(); var postDraw=new List<double>(); var intervals=new List<double>();
+                        var calls=new List<double>(); var sourceTimes=new List<double>();
+                        Func<int> read=delegate {
+                            bool coherent;
+                            int seq;
+                            if(frame==null) seq=observer.Frame(Scene.Scroll,out coherent);
+                            else { capture.Invoke(frame,new object[]{0}); seq=observer.BgrFrame(pixels,stride,Scene.Scroll,out coherent); }
+                            return coherent ? seq : -1;
+                        };
+                        long calibrated=Now; while(read()!=Calibration) {
+                            if(Now-calibrated>Ticks(5000)) throw new IOException("Source marker unavailable: "+path);
+                            Thread.Sleep(2);
+                        }
+                        long start=Now+Ticks(120),last=0;
+                        var sender=new Thread(delegate() {
+                            using(var timer=new Deadline()) for(int i=1;i<=Changes;i++) {
+                                timer.Until(start+(i-1)*Stopwatch.Frequency/rate);
+                                Interlocked.Exchange(ref issued[i],Now);
+                                mouse_event(0x0800,0,0,-120,UIntPtr.Zero);
+                            }
+                        }) { IsBackground=true };
+                        sender.Start();
+                        int seen=0;
+                        using(var timer=new Deadline()) while(seen<Changes) {
+                            long began=Now; int id=read(); long end=Now;
+                            if(began>=start) calls.Add(Ms(end-began));
+                            if(id>seen && id<=Changes && issued[id]>0) {
+                                long timestamp=frame==null ? observer.Timestamp : end;
+                                if(timestamp<issued[id]) throw new IOException("Source captured a state before issue.");
+                                if(last>0) intervals.Add(Ms(timestamp-last));
+                                last=timestamp; seen=id;
+                                delays.Add(Ms(timestamp-issued[id]));
+                                long drawn=Interlocked.Read(ref source.Drawn[id]);
+                                if(drawn!=0) postDraw.Add(Ms(timestamp-drawn));
+                            }
+                            if(end-start>Ticks(10000)) throw new IOException("Source did not reach final state: "+path+" "+seen);
+                            if(seen<Changes) timer.Until(Now+Ticks(1));
+                        }
+                        sender.Join();
+                        for(int i=1;i<=Changes;i++) if(source.Received[i]>0) sourceTimes.Add(Ms(source.Received[i]-issued[i]));
+                        Console.WriteLine("SOURCE CAPACITY method={0} rate={1} version={2} resolution={3}x{4} issued={5} handled={6} observed={7} input_to_capture_p50_ms={8:F2} input_to_capture_p95_ms={9:F2} draw_to_capture_p50_ms={10} frame_gap_p95_ms={11:F2} read_call_p50_ms={12:F2} read_call_p95_ms={13:F2} input_to_handler_p50_ms={14:F2} observer_missed={15} actual_issue_hz={16:F2}",
+                            path,rate,release.GetName().Version,bounds.Width,bounds.Height,Changes,sourceTimes.Count,delays.Count,
+                            P(delays,.5),P(delays,.95),PercentileOrNA(postDraw,.5),P(intervals,.95),P(calls,.5),P(calls,.95),
+                            P(sourceTimes,.5),observer.Skipped,(Changes-1)*1000.0/Ms(issued[Changes]-issued[1]));
+                    }
+                }
+            }
+        }
+    }
+
     [STAThread]
     static int Main(string[] args)
     {
@@ -972,6 +1056,7 @@ internal static class DisplayLatency
             if(Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted" ||
                 Environment.GetEnvironmentVariable("RUNNER_OS")!="Windows" || !Environment.UserInteractive)
                 throw new InvalidOperationException("Run the two-output test on the disposable Windows runner.");
+            if(args.Length==2 && args[1]=="--source-capacity") { SourceCapacity(args[0]); return 0; }
             if(args.Length==2 && args[1]=="--prepare-fixture") {
                 // In the disposable VM call the application's display provisioner directly so
                 // CI can record errors that the end-user command otherwise shows in a modal dialog.
