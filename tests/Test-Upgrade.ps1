@@ -35,6 +35,9 @@ try {
     if ((Get-Item -LiteralPath $exe).VersionInfo.FileVersion -ne "$NewVersion.0") { throw 'Executable was not upgraded.' }
     $nativeDll = Join-Path (Split-Path -Parent $exe) 'DuetCapture.dll'
     if ([version]$NewVersion -ge [version]'1.2.0' -and !(Test-Path -LiteralPath $nativeDll)) { throw 'Native capture library missing.' }
+    if ([version]$NewVersion -ge [version]'1.3.0' -and (Get-Item -LiteralPath $nativeDll).VersionInfo.FileVersion -ne "$NewVersion.0") {
+        throw 'Previous desktop capture library remains after upgrade.'
+    }
     $rules=@(Get-NetFirewallRule -DisplayName 'DuetDesk*' -PolicyStore PersistentStore)
     if ($rules.Count -ne 1 -or $rules[0].Profile -ne 'Private') { throw 'Upgrade left incorrect firewall registration.' }
     Write-Output "UPGRADE PASS: $PreviousVersion replaced by $NewVersion; one product, current executable, one private firewall rule."
