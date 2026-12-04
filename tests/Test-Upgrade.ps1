@@ -1,6 +1,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$PreviousMsi,
-    [Parameter(Mandatory=$true)][string]$NewMsi
+    [Parameter(Mandatory=$true)][string]$NewMsi,
+    [string]$PreviousVersion = '1.0.0',
+    [string]$NewVersion = '1.1.0'
 )
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
@@ -24,18 +26,20 @@ if (@(InstalledProduct).Count -ne 0) { throw 'Upgrade test needs a clean install
 try {
     RunInstaller '/i' $previousPath
     $old=@(InstalledProduct)
-    if ($old.Count -ne 1 -or $old[0].DisplayVersion -ne '1.0.0') { throw 'Could not establish 1.0 baseline.' }
+    if ($old.Count -ne 1 -or $old[0].DisplayVersion -ne $PreviousVersion) { throw "Could not establish $PreviousVersion baseline." }
     RunInstaller '/i' $newPath
     $new=@(InstalledProduct)
-    if ($new.Count -ne 1 -or $new[0].DisplayVersion -ne '1.1.0' -or $new[0].PSChildName -eq $old[0].PSChildName) {
+    if ($new.Count -ne 1 -or $new[0].DisplayVersion -ne $NewVersion -or $new[0].PSChildName -eq $old[0].PSChildName) {
         throw 'Major upgrade did not replace the previous product.'
     }
-    if ((Get-Item -LiteralPath $exe).VersionInfo.FileVersion -ne '1.1.0.0') { throw 'Executable was not upgraded.' }
+    if ((Get-Item -LiteralPath $exe).VersionInfo.FileVersion -ne "$NewVersion.0") { throw 'Executable was not upgraded.' }
+    $nativeDll = Join-Path (Split-Path -Parent $exe) 'DuetCapture.dll'
+    if ([version]$NewVersion -ge [version]'1.2.0' -and !(Test-Path -LiteralPath $nativeDll)) { throw 'Native capture library missing.' }
     $rules=@(Get-NetFirewallRule -DisplayName 'DuetDesk*' -PolicyStore PersistentStore)
     if ($rules.Count -ne 1 -or $rules[0].Profile -ne 'Private') { throw 'Upgrade left incorrect firewall registration.' }
-    Write-Output 'UPGRADE PASS: 1.0.0 replaced by 1.1.0; one product, current executable, one private firewall rule.'
+    Write-Output "UPGRADE PASS: $PreviousVersion replaced by $NewVersion; one product, current executable, one private firewall rule."
 } finally {
     foreach ($product in @(InstalledProduct)) { RunInstaller '/x' $product.PSChildName }
 }
-if (@(InstalledProduct).Count -or (Test-Path -LiteralPath $exe)) { throw 'Upgrade uninstall left a product or executable.' }
+if (@(InstalledProduct).Count -or (Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $nativeDll)) { throw 'Upgrade uninstall left product files.' }
 Write-Output 'UPGRADE CLEANUP PASS'

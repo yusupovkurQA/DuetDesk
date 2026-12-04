@@ -5,13 +5,13 @@ on:
       tag:
         description: Release to check
         required: true
-        default: v1.1.0
+        default: v1.2.0
 permissions:
   contents: read
 jobs:
   install:
     runs-on: windows-2025
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,16 +29,25 @@ jobs:
           if ((Get-FileHash "$env:RUNNER_TEMP/DuetDesk-Setup-x64.msi").Hash -ne $expected) { throw 'Checksum mismatch' }
       - name: Install, start and uninstall on a disposable Windows VM
         shell: pwsh
-        run: ./tests/InstallSmoke.ps1 -Msi "$env:RUNNER_TEMP/DuetDesk-Setup-x64.msi" -TryVirtualDisplay
-      - name: Upgrade an installed copy of version 1.0
-        if: inputs.tag == 'v1.1.0'
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.tag }}
         run: |
-          $old = Join-Path $env:RUNNER_TEMP 'DuetDesk-1.0'
-          gh release download v1.0.0 --repo $env:GITHUB_REPOSITORY --dir $old --pattern 'DuetDesk-Setup-x64.msi'
-          if ($LASTEXITCODE) {throw 'Could not download the previous installer.'}
-          $previous = Join-Path $old 'DuetDesk-Setup-x64.msi'
-          if ((Get-FileHash $previous).Hash -ne '280CDB3CC9331A4EF54D9220607C766AC66F433DF3358495EBE5DEA6BCEDB5CD') {throw 'Previous installer checksum mismatch.'}
-          ./tests/Test-Upgrade.ps1 -PreviousMsi $previous -NewMsi "$env:RUNNER_TEMP/DuetDesk-Setup-x64.msi"
+          $current = Join-Path $env:RUNNER_TEMP 'DuetDesk-Setup-x64.msi'
+          $baseline = @{
+            'v1.1.0' = @('1.0.0','280CDB3CC9331A4EF54D9220607C766AC66F433DF3358495EBE5DEA6BCEDB5CD')
+            'v1.2.0' = @('1.1.0','A6F21F70E085CF0BFC3F76B8DDF82240AFAC06A056D06A149BB76CC804D9EF82')
+          }[$env:RELEASE]
+          $options = @{}
+          if ($baseline) {
+            $old = Join-Path $env:RUNNER_TEMP 'DuetDesk-baseline'
+            gh release download "v$($baseline[0])" --repo $env:GITHUB_REPOSITORY --dir $old --pattern 'DuetDesk-Setup-x64.msi'
+            if ($LASTEXITCODE) { throw 'Could not download baseline.' }
+            $previous = Join-Path $old 'DuetDesk-Setup-x64.msi'
+            if ((Get-FileHash $previous).Hash -ne $baseline[1]) { throw 'Unexpected previous MSI.' }
+            if ($env:RELEASE -eq 'v1.2.0') { $options.PreviousMsi = $previous }
+          }
+          ./tests/InstallSmoke.ps1 -Msi $current -TryVirtualDisplay @options
+          if ($baseline) {
+            ./tests/Test-Upgrade.ps1 -PreviousMsi $previous -NewMsi $current -PreviousVersion $baseline[0] -NewVersion $env:RELEASE.Substring(1)
+          }

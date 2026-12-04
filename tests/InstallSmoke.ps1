@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Msi,
-    [switch]$TryVirtualDisplay
+    [switch]$TryVirtualDisplay,
+    [string]$PreviousMsi
 )
 $ErrorActionPreference = 'Stop'
 $package = (Get-Item -LiteralPath $Msi).FullName
@@ -112,7 +113,7 @@ function Test-InstalledInput([int]$expectedScreens) {
     $err = Join-Path $logs "input-$expectedScreens-errors.txt"
     $child = Start-Process -FilePath $bin -ArgumentList ('"' + $exe + '" ' + $expectedScreens) -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
     try {
-        if (!$child.WaitForExit(70000)) { $child.Kill(); throw 'Input check timed out.' }
+        if (!$child.WaitForExit(100000)) { $child.Kill(); throw 'Input check timed out.' }
         Get-Content -LiteralPath $out,$err | Out-Host
         if ($child.ExitCode -ne 0) {throw "Input checks failed (exit $($child.ExitCode))."}
         Write-Host 'INPUT PASS: installed application sends real input to the test windows on the disposable desktop.'
@@ -144,6 +145,7 @@ function Test-VirtualDisplay {
         Invoke-DisplayCommand '--prepare-display'
         if (@(Measure-Desktops).Count -ne 2) { throw 'Repeated prepare changed the number of displays.' }
         try { Test-InstalledInput 2 } catch { $script:inputFailure = $_.Exception.Message; throw }
+        if ($PreviousMsi) { & (Join-Path $PSScriptRoot 'Test-DisplayLatency.ps1') -PreviousMsi $PreviousMsi -CurrentExe $exe }
     } finally {
         if (Test-Path -LiteralPath (Join-Path $driverCache 'owned-device.txt')) {
             Invoke-DisplayCommand '--remove-display'

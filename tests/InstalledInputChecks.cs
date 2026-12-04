@@ -74,15 +74,24 @@ internal static class InstalledInputChecks
     private sealed class Capture
     {
         private readonly BinaryReader reader;
+        private readonly BinaryWriter writer;
+        private readonly bool fast;
         private readonly Point[] samples;
         private readonly Rectangle[] displays;
         private readonly int[] seen = new int[2];
+        private readonly int[] frames = new int[2], fullFrames = new int[2], sequences = new int[2];
+        private readonly Size[] canvases = new Size[2];
         private readonly string[] last = { "none", "none" };
         private readonly object gate = new object();
+        private bool hold;
         private Exception failure;
-        internal Capture(SslStream tls, Surface[] forms)
+
+        internal Capture(SslStream tls, BinaryWriter outbound, Surface[] forms, bool fast)
         {
             reader = new BinaryReader(tls);
+            writer = outbound;
+            this.fast = fast;
+            hold = fast;
             samples = forms.Select(f => f.Sample).ToArray();
             displays = forms.Select(f => f.Display).ToArray();
             int count = reader.ReadInt32();
@@ -97,25 +106,67 @@ internal static class InstalledInputChecks
             {
                 while (true)
                 {
-                    if (reader.ReadByte() != 1) throw new IOException("Unexpected frame.");
-                    int i = reader.ReadByte(), length = reader.ReadInt32();
-                    if (i >= displays.Length || length <= 0 || length > 32000000) throw new IOException("Invalid frame.");
-                    using (var buffer = new MemoryStream(reader.ReadBytes(length)))
+                    if (reader.ReadByte() != (fast ? 2 : 1)) throw new IOException("Unexpected video message.");
+                    int i = reader.ReadByte();
+                    if (i >= displays.Length) throw new IOException("Unknown monitor.");
+                    int sequence = 0, width = 0, height = 0;
+                    var rect = Rectangle.Empty;
+                    if (fast)
+                    {
+                        sequence = reader.ReadInt32();
+                        width = reader.ReadInt32(); height = reader.ReadInt32();
+                        rect = new Rectangle(reader.ReadInt32(),reader.ReadInt32(),reader.ReadInt32(),reader.ReadInt32());
+                        if (sequence <= sequences[i] || width < 1 || height < 1 || rect.X < 0 || rect.Y < 0 ||
+                            rect.Width < 1 || rect.Height < 1 || (long)rect.X + rect.Width > width || (long)rect.Y + rect.Height > height)
+                            throw new IOException("Invalid video sequence or rectangle.");
+                    }
+                    int length = reader.ReadInt32();
+                    if (length <= 0 || length > 32*1024*1024) throw new IOException("Invalid JPEG length.");
+                    byte[] data = reader.ReadBytes(length);
+                    if (data.Length != length) throw new EndOfStreamException();
+                    using (var buffer = new MemoryStream(data))
                     using (var image = new Bitmap(buffer))
                     {
+                        if (!fast)
+                        {
+                            width = image.Width; height = image.Height;
+                            rect = new Rectangle(0,0,width,height);
+                        }
+                        if (image.Size != rect.Size) throw new IOException("JPEG size differs from the patch header.");
+                        bool full = rect == new Rectangle(0,0,width,height);
                         Rectangle d = displays[i];
-                        Color pixel = image.GetPixel((samples[i].X - d.Left) * image.Width / d.Width,
-                                                     (samples[i].Y - d.Top) * image.Height / d.Height);
+                        Point p = new Point((samples[i].X - d.Left)*width/d.Width, (samples[i].Y - d.Top)*height/d.Height);
                         lock (gate) {
-                            last[i] = pixel.ToString();
-                            if (Near(pixel, Initial[i])) seen[i] |= 1;
-                            if (Near(pixel, Changed[i])) seen[i] |= 2;
+                            if (!full && (frames[i] == 0 || canvases[i] != new Size(width,height)))
+                                throw new IOException("Patch without a matching base.");
+                            canvases[i] = new Size(width,height);
+                            frames[i]++;
+                            if (full) fullFrames[i]++;
+                            sequences[i] = sequence;
+                            if (rect.Contains(p))
+                            {
+                                Color pixel = image.GetPixel(p.X-rect.Left,p.Y-rect.Top);
+                                last[i] = pixel.ToString();
+                                if (Near(pixel, Initial[i])) seen[i] |= 1;
+                                if (Near(pixel, Changed[i])) seen[i] |= 2;
+                                if (Near(pixel, Color.Cyan)) seen[i] |= 4;
+                                if (Near(pixel, Color.OrangeRed)) seen[i] |= 8;
+                            }
+                            if (fast && !hold) Control(writer,13,i,sequence);
                         }
                     }
                 }
             }
             catch (Exception ex) { lock (gate) failure = ex; }
         }
+        internal void AllowFrames()
+        {
+            lock (gate) {
+                for (int i=0;i<displays.Length;i++) Control(writer,13,i,sequences[i]);
+                hold=false;
+            }
+        }
+        internal int Count(int i, bool full) { lock (gate) return full ? fullFrames[i] : frames[i]; }
         private static bool Near(Color observed, Color expected)
         {
             return Math.Abs(observed.R - expected.R) < 40 && Math.Abs(observed.G - expected.G) < 40 &&
@@ -156,9 +207,46 @@ internal static class InstalledInputChecks
             throw new InvalidOperationException("Input refused outside the test's own windows.");
         if (vk != 0 && (!target.Edit.Focused || GetForegroundWindow() != target.Handle))
             throw new InvalidOperationException("Input refused outside the test's text box.");
-        writer.Write(kind); writer.Write(index);
-        writer.Write(absolute.X - target.Display.Left); writer.Write(absolute.Y - target.Display.Top);
-        writer.Write(vk); writer.Flush();
+        lock (writer) {
+            writer.Write(kind); writer.Write(index);
+            writer.Write(absolute.X - target.Display.Left); writer.Write(absolute.Y - target.Display.Top);
+            writer.Write(vk); writer.Flush();
+        }
+    }
+    private static void Control(BinaryWriter writer, byte kind, int index, int detail)
+    {
+        lock (writer) {
+            writer.Write(kind); writer.Write(index); writer.Write(0); writer.Write(0); writer.Write(detail); writer.Flush();
+        }
+    }
+    private static void Pump(int milliseconds)
+    {
+        var clock=Stopwatch.StartNew();
+        do { Application.DoEvents(); Thread.Sleep(10); } while(clock.ElapsedMilliseconds<milliseconds);
+    }
+    private static void CheckFlow(Capture capture, BinaryWriter writer, Surface[] forms)
+    {
+        foreach (var form in forms) { form.Indicator.BackColor = Color.Cyan; form.Refresh(); }
+        Pump(420);
+        for (int i=0;i<forms.Length;i++)
+            if (capture.Count(i,false)!=1 || capture.Count(i,true)!=1 || capture.Saw(i,4))
+                throw new IOException("Host exceeded one unacknowledged frame per display.");
+        capture.AllowFrames();
+        Until(()=>Enumerable.Range(0,forms.Length).All(i=>capture.Saw(i,4)), "No fresh data after returning credit.");
+        for(int i=0;i<forms.Length;i++)
+            if(capture.Count(i,false)==capture.Count(i,true)) throw new IOException("Small screen change never produced a JPEG rectangle.");
+        Control(writer,14,0,0);
+        Pump(350); // Allow a packet already in transit when the peer received pause.
+        int[] counts = Enumerable.Range(0,forms.Length).Select(i=>capture.Count(i,false)).ToArray();
+        int[] full = Enumerable.Range(0,forms.Length).Select(i=>capture.Count(i,true)).ToArray();
+        foreach(var form in forms){ form.Indicator.BackColor = Color.OrangeRed; form.Refresh(); }
+        Pump(450);
+        for(int i=0;i<forms.Length;i++)
+            if(capture.Count(i,false)!=counts[i] || capture.Saw(i,8)) throw new IOException("Host sent changes while paused.");
+        Control(writer,15,0,0);
+        Until(()=>Enumerable.Range(0,forms.Length).All(i=>capture.Saw(i,8) && capture.Count(i,true)>full[i]),
+            "Resume did not refresh the base on every monitor.");
+        Console.WriteLine("FLOW PASS: per-display credit, JPEG patches, pause and full refresh after resume");
     }
     private static int TemporaryPort()
     {
@@ -167,7 +255,7 @@ internal static class InstalledInputChecks
         try { return ((IPEndPoint)probe.LocalEndpoint).Port; }
         finally { probe.Stop(); }
     }
-    private static void RunInstalled(string path, Surface[] forms, int requested, bool legacy)
+    private static void RunInstalled(string path, Surface[] forms, int requested, bool legacy, bool fast)
     {
         var assembly = Assembly.LoadFrom(path);
         var wire = assembly.GetType("DuetDesk.Wire", true);
@@ -189,17 +277,19 @@ internal static class InstalledInputChecks
             tcp.NoDelay = true;
             using (var tls = (SslStream)Call(wire, null, "ClientAuthenticate", tcp, "127.0.0.1", pin))
             {
-                Call(wire, null, "WriteText", tls, legacy ? "DUET1" : "DUET2");
+                Call(wire, null, "WriteText", tls, legacy ? "DUET1" : fast ? "DUET3" : "DUET2");
                 Call(wire, null, "WriteText", tls, code);
                 if (!legacy) Call(wire, null, "WriteText", tls, requested.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 if ((string)Call(wire, null, "ReadText", tls, 32) != "OK") throw new Exception("Connection refused.");
-                var capture = new Capture(tls, forms);
+                var writer = new BinaryWriter(tls);
+                var capture = new Capture(tls, writer, forms, fast);
                 var consumer = new Thread(capture.Read) { IsBackground = true };
                 consumer.Start();
                 try
                 {
-                    var writer = new BinaryWriter(tls);
+
                     Until(delegate { return Enumerable.Range(0, forms.Length).All(i => capture.Saw(i, 1)); }, "Initial JPEG colors for all negotiated monitors.");
+                    if (fast) CheckFlow(capture, writer, forms);
                     for (int i = 0; i < forms.Length; i++)
                     {
                         var form = forms[i];
@@ -237,6 +327,17 @@ internal static class InstalledInputChecks
     [STAThread]
     private static int Main(string[] args)
     {
+        if(args.Length==2 && args[0]=="--viewer-only"){
+            try{
+                string file=Path.GetFullPath(args[1]);
+                bool modern=new Version(FileVersionInfo.GetVersionInfo(file).FileVersion)>=new Version(1,2);
+                InstalledViewerChecks.PrivateDesktop(delegate{
+                    var displays=Screen.AllScreens.OrderByDescending(s=>s.Primary).ThenBy(s=>s.Bounds.Left).ThenBy(s=>s.Bounds.Top).ToArray();
+                    InstalledViewerChecks.CheckSessions(file,displays,modern);
+                });
+                return 0;
+            }catch(Exception e){Console.Error.WriteLine(e);return 1;}
+        }
         if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
             Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted" ||
             Environment.GetEnvironmentVariable("RUNNER_OS") != "Windows" ||
@@ -251,8 +352,9 @@ internal static class InstalledInputChecks
             if (args.Length != 2 || !File.Exists(args[0]) || !int.TryParse(args[1],out physical) || physical < 1 || physical > 2)
                 throw new ArgumentException("Expected path to installed DuetDesk.exe and expected OS screen count (1 or 2).");
             string path=Path.GetFullPath(args[0]);
-            bool legacy=FileVersionInfo.GetVersionInfo(path).FileMajorPart == 1 && FileVersionInfo.GetVersionInfo(path).FileMinorPart == 0;
-            using (var watchdog = new System.Threading.Timer(delegate { Console.Error.WriteLine("UI test deadline exceeded."); Environment.Exit(3); }, null, 55000, Timeout.Infinite))
+            var version = new Version(FileVersionInfo.GetVersionInfo(path).FileVersion);
+            bool legacy = version < new Version(1,1), fast = version >= new Version(1,2);
+            using (var watchdog = new System.Threading.Timer(delegate { Console.Error.WriteLine("UI test deadline exceeded."); Environment.Exit(3); }, null, 90000, Timeout.Infinite))
             {
                 Screen[] screens = Screen.AllScreens.OrderByDescending(s => s.Primary).ThenBy(s => s.Bounds.Left).ThenBy(s => s.Bounds.Top).ToArray();
                 if (screens.Length != physical || (physical == 2 && screens[0].Bounds.IntersectsWith(screens[1].Bounds)))
@@ -260,7 +362,7 @@ internal static class InstalledInputChecks
                 if (!legacy)
                 {
                     if (physical == 1) InstalledViewerChecks.CheckSingleHostButton(path);
-                    InstalledViewerChecks.CheckSessions(path, screens);
+                    InstalledViewerChecks.CheckSessions(path, screens, fast);
                 }
                 foreach (int requested in legacy ? new[]{2} : new[]{1,2}) {
                     if (legacy && physical != 2) throw new Exception("Legacy input test expects two monitors.");
@@ -273,7 +375,7 @@ internal static class InstalledInputChecks
                         first.Activate();
                         SetForegroundWindow(first.Handle);
                         Until(delegate { return Ours(GetForegroundWindow()); }, "Own test form never acquired foreground.");
-                        RunInstalled(path,offered,requested,legacy);
+                        RunInstalled(path,offered,requested,legacy,fast);
                         Console.WriteLine("HOST MODE PASS: OS="+physical+" requested="+requested+" negotiated="+count+" JPEG, click, typing and drag");
                     }
                 }

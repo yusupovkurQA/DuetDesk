@@ -1,5 +1,7 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -61,25 +63,60 @@ internal static class InstalledViewerChecks
         }
     }
 
-    static byte[] Frame(Color color)
+    static byte[] Frame(Color color, Size size)
     {
-        using(var image=new Bitmap(320,180)) using(var g=Graphics.FromImage(image)) using(var data=new MemoryStream()) {
+        using(var image=new Bitmap(size.Width,size.Height)) using(var g=Graphics.FromImage(image)) using(var data=new MemoryStream()) {
             g.Clear(color); image.Save(data,ImageFormat.Jpeg); return data.ToArray();
         }
     }
+
+    static readonly Rectangle Canvas = new Rectangle(0,0,320,180), Patch = new Rectangle(144,72,48,40);
+    static readonly Color[] Changes = {Color.Turquoise, Color.Gold};
+    static void SendFrame(BinaryWriter writer, bool fast, int i, int sequence, Rectangle rect, Color color)
+    {
+        byte[] data = Frame(color,rect.Size);
+        writer.Write(fast ? (byte)2 : (byte)1); writer.Write((byte)i);
+        if (fast) {
+            writer.Write(sequence); writer.Write(Canvas.Width); writer.Write(Canvas.Height);
+            writer.Write(rect.X); writer.Write(rect.Y); writer.Write(rect.Width); writer.Write(rect.Height);
+        }
+        writer.Write(data.Length); writer.Write(data); writer.Flush();
+    }
     static Form[] Windows() {return Application.OpenForms.Cast<Form>().Where(f=>f.GetType().Name=="MonitorWindow").ToArray();}
-    static bool Shows(Form window,Color expected)
+    static bool Near(Color p,Color expected)
+    {return Math.Abs(p.R-expected.R)<18 && Math.Abs(p.G-expected.G)<18 && Math.Abs(p.B-expected.B)<18;}
+    static bool Shows(Form window,Color center,Color surrounding)
     {
         using(var bitmap=new Bitmap(window.ClientSize.Width,window.ClientSize.Height)) {
             window.DrawToBitmap(bitmap,new Rectangle(Point.Empty,window.ClientSize));
-            Color p=bitmap.GetPixel(bitmap.Width/2,bitmap.Height/2);
-            return Math.Abs(p.R-expected.R)<18 && Math.Abs(p.G-expected.G)<18 && Math.Abs(p.B-expected.B)<18;
+            int x=bitmap.Width/2, y=bitmap.Height/2;
+            int width=(int)Math.Min(bitmap.Width,bitmap.Height*320.0/180.0);
+            return Near(bitmap.GetPixel(x,y),center) && Near(bitmap.GetPixel(x-width/4,y),surrounding);
         }
     }
+    static void Key(Form window, bool down, Keys key)
+    {
+        var message=Message.Create(window.Handle,down ? 0x100 : 0x101,(IntPtr)(int)key,(IntPtr)1);
+        window.PreProcessMessage(ref message);
+    }
+    sealed class Received
+    {
+        readonly List<int[]> events = new List<int[]>();
+        internal void Add(BinaryReader reader)
+        {
+            var packet = new[]{(int)reader.ReadByte(),reader.ReadInt32(),reader.ReadInt32(),reader.ReadInt32(),reader.ReadInt32()};
+            lock(events) events.Add(packet);
+        }
+        internal bool Has(int kind,int index=0,int detail=0)
+        {lock(events) return events.Any(p=>p[0]==kind && p[1]==index && p[2]==0 && p[3]==0 && p[4]==detail);}
+        internal bool HasWheel(int x,int y)
+        {lock(events) return events.Any(p=>p[0]==8 && p[1]==0 && Math.Abs(p[2]-x)<=2 && Math.Abs(p[3]-y)<=2 && p[4]==120);}
+        internal int Count(int kind)
+        {lock(events) return events.Count(p=>p[0]==kind);}
+    }
 
-    // Exercise Start/Toggle/Stop of the installed viewer on the real local monitor configuration.
-    // A TLS peer provides synthetic remote screens; the host and SendInput checks run separately.
-    internal static void CheckSessions(string path,Screen[] screens)
+    // Exercise the viewer from the supplied production binary; all outbound input terminates at the fixture.
+    internal static void CheckSessions(string path,Screen[] screens,bool fast)
     {
         var assembly=Assembly.LoadFrom(path);
         var wire=assembly.GetType("DuetDesk.Wire",true);
@@ -93,53 +130,111 @@ internal static class InstalledViewerChecks
                 int port=((IPEndPoint)listener.LocalEndpoint).Port;
                 int wireRequested=Math.Min(requested,screens.Length);
                 int negotiated=Math.Min(remote,wireRequested);
+                var captured=new Received();
                 string last="";
                 Exception peerError=null;
-                using(var done=new ManualResetEvent(false))
+                using(var sendPatch=new ManualResetEvent(false))
+                using(var patchWritten=new ManualResetEvent(false))
                 using(var viewer=(IDisposable)Activator.CreateInstance(viewerType,Instance,null,new object[]{new Action<string>(s=>last=s)},null)){
                     var worker=new Thread(delegate() {
                         try {
                             using(var client=listener.AcceptTcpClient())
                             using(var stream=(SslStream)wire.GetMethod("ServerAuthenticate",Static).Invoke(null,new object[]{client,cert})){
-                                client.ReceiveTimeout=4000;
+                                client.NoDelay=true;
                                 Func<string> read=()=> (string)wire.GetMethod("ReadText",Static).Invoke(null,new object[]{stream,32});
-                                Check(read()=="DUET2" && read()=="173921" && read()==wireRequested.ToString(),"Viewer sent incorrect monitor negotiation");
+                                Check(read()==(fast ? "DUET3" : "DUET2") && read()=="173921" && read()==wireRequested.ToString(),"Viewer sent incorrect monitor negotiation");
                                 wire.GetMethod("WriteText",Static).Invoke(null,new object[]{stream,"OK"});
                                 var writer=new BinaryWriter(stream);
                                 writer.Write(negotiated);
-                                for(int i=0;i<negotiated;i++){writer.Write(320);writer.Write(180);}
-                                for(int i=0;i<negotiated;i++){byte[] data=Frame(Colors[i]);writer.Write((byte)1);writer.Write((byte)i);writer.Write(data.Length);writer.Write(data);}
-                                writer.Flush(); done.WaitOne(12000);
+                                for(int i=0;i<negotiated;i++){writer.Write(fast ? 640 : Canvas.Width);writer.Write(fast ? 360 : Canvas.Height);}
+                                for(int i=0;i<negotiated;i++)SendFrame(writer,fast,i,1,Canvas,Colors[i]);
+                                if(fast){
+                                    var incoming=new BinaryReader(stream);
+                                    while(!Enumerable.Range(0,negotiated).All(i=>captured.Has(13,i,1)))captured.Add(incoming);
+                                    if(!sendPatch.WaitOne(9000))throw new TimeoutException("Timed out waiting to send patches.");
+                                    for(int i=0;i<negotiated;i++)SendFrame(writer,true,i,2,Patch,Changes[i]);
+                                    patchWritten.Set();
+                                }
+                                var reader=new BinaryReader(stream);
+                                while(true)captured.Add(reader);
                             }
-                        }catch(Exception e){peerError=e;}
+                        }catch(EndOfStreamException){}
+                         catch(IOException e){if(!(e.InnerException is SocketException))peerError=e;}
+                         catch(Exception e){peerError=e;}
                     }){IsBackground=true};
                     worker.Start();
                     try{
                         start.Invoke(viewer,new object[]{"127.0.0.1",port,"173921",pin,requested});
-                        Wait(delegate {
+                        Func<bool,bool> viewsMatch=changed=>{
                             if(peerError!=null)throw new IOException("TLS fixture failed",peerError);
                             var views=Windows();
                             if(views.Length!=negotiated) return false;
                             for(int i=0;i<negotiated;i++){
                                 var form=views.SingleOrDefault(f=>f.Bounds==screens[i].Bounds);
-                                if(form==null || !form.Visible || !Shows(form,Colors[i]))return false;
+                                if(form==null || !form.Visible || !Shows(form,changed?Changes[i]:Colors[i],Colors[i]))return false;
                             }
                             return true;
-                        },"Installed viewer did not draw each negotiated screen. "+last);
+                        };
+                        Wait(()=>viewsMatch(false),"Installed viewer did not draw each negotiated screen. "+last);
                         var peerWindows=Windows();
+                        if(fast) {
+                            Wait(()=>Enumerable.Range(0,negotiated).All(i=>captured.Has(13,i,1)),"Missing initial frame ACK");
+                            sendPatch.Set();
+                            Check(patchWritten.WaitOne(2000),"TLS fixture did not send patches");
+                            // Deliberately do not dispatch a window message while the patches arrive.
+                            Thread.Sleep(180);
+                            Check(captured.Count(13)==negotiated,"Viewer returned credit before its UI consumed the patch");
+                            Wait(()=>viewsMatch(true) && Enumerable.Range(0,negotiated).All(i=>captured.Has(13,i,2)),
+                                "Installed viewer did not compose and acknowledge the patch on its matching base");
+                        }
+                        var primary=peerWindows.Single(f=>f.Bounds==screens[0].Bounds);
+                        var center=new MouseEventArgs(MouseButtons.None,0,primary.ClientSize.Width/2,primary.ClientSize.Height/2,120);
+                        primary.GetType().GetMethod("OnMouseWheel",Instance).Invoke(primary,new object[]{center});
+                        Wait(()=>captured.HasWheel(fast ? 320 : 160,fast ? 180 : 90),
+                            "A pointer on the scaled image must still target the original host desktop coordinates");
+                        Key(primary,true,Keys.X);
+                        Wait(()=>captured.Has(9,0,(int)Keys.X),"Viewer did not route a held key");
+                        int releases=captured.Count(11);
                         viewerType.GetMethod("Toggle",Instance).Invoke(viewer,null);
-                        Wait(()=>peerWindows.All(f=>!f.Visible),"Switch back to local desktop");
+                        Wait(()=>peerWindows.All(f=>!f.Visible) && captured.Count(11)>releases && (!fast || captured.Has(14)),
+                            "Switch must release held input, hide windows and pause the sender");
+                        Key(primary,true,Keys.Y); Key(primary,false,Keys.Y);
                         viewerType.GetMethod("Toggle",Instance).Invoke(viewer,null);
-                        Wait(()=>peerWindows.All(f=>f.Visible),"Restore the same viewer windows");
+                        Wait(()=>peerWindows.All(f=>f.Visible) && (!fast || captured.Has(15)),"Restore same viewer windows and resume sender");
+                        Key(primary,true,Keys.Z); Key(primary,false,Keys.Z);
+                        Wait(()=>captured.Has(9,0,(int)Keys.Z) && captured.Has(10,0,(int)Keys.Z),"Viewer did not route keys after return");
+                        Check(!captured.Has(9,0,(int)Keys.Y),"Hidden viewer forwarded a key");
                         viewerType.GetMethod("Stop",Instance).Invoke(viewer,null);
                         Wait(()=>peerWindows.All(f=>f.IsDisposed),"Close viewer windows after Stop");
-                        Console.WriteLine("VIEWER MODE PASS: local="+screens.Length+" remote="+remote+" requested="+requested+" windows="+negotiated+" pixels, switch, restore and stop");
+                        Console.WriteLine("VIEWER MODE PASS: local="+screens.Length+" remote="+remote+" requested="+requested+" windows="+negotiated+" pixels, switch, key routing and restore, protocol="+(fast?"DUET3":"DUET2"));
                     }finally {
-                        done.Set(); listener.Stop(); worker.Join(3000);
+                        viewerType.GetMethod("Stop",Instance).Invoke(viewer,null);
+                        sendPatch.Set(); listener.Stop(); worker.Join(3500);
                     }
                     if(peerError!=null)throw new IOException("TLS fixture failed",peerError);
                 }
             }
         }
+    }
+
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern IntPtr CreateDesktop(string name,IntPtr device,IntPtr mode,int flags,int access,IntPtr security);
+    [DllImport("user32.dll",SetLastError=true)] static extern bool SetThreadDesktop(IntPtr desktop);
+    [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+    internal static void PrivateDesktop(Action check)
+    {
+        var desktop=CreateDesktop("DuetDesk-ViewerQA-"+Guid.NewGuid().ToString("N"),IntPtr.Zero,IntPtr.Zero,0,0x01ff,IntPtr.Zero);
+        if(desktop==IntPtr.Zero)throw new System.ComponentModel.Win32Exception();
+        Exception error=null;
+        try {
+            var thread=new Thread(delegate(){
+                try {
+                    if(!SetThreadDesktop(desktop))throw new System.ComponentModel.Win32Exception();
+                    check();
+                }catch(Exception e){error=e;}
+            });
+            thread.Start();thread.Join();
+            if(error!=null)throw new Exception("Private desktop test failed",error);
+        }finally{ CloseDesktop(desktop); }
     }
 }
