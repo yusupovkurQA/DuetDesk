@@ -1017,6 +1017,13 @@ internal static class DisplayLatency
         Console.WriteLine("DISPLAY REFRESH role={0} width={1} height={2} dm_frequency_hz={3} dwm_status={4:X8} dwm_global_rate={5}/{6} dwm_period_ms={7:F3}",
             role,display.Width,display.Height,hz,hr,numerator,denominator,Ms(period));
     }
+    static string SourceBackend(Type frameType,object frame)
+    {
+        var fast=frameType.GetField("fast",Instance).GetValue(frame);
+        if(fast==null) return "GDI";
+        var graphics=fast.GetType().GetProperty("Graphics",Instance);
+        return graphics!=null && (bool)graphics.GetValue(fast,null) ? "WGC" : "DXGI";
+    }
     static void SourceCapacity(string app)
     {
         var release=Assembly.LoadFile(Path.GetFullPath(app));
@@ -1026,20 +1033,18 @@ internal static class DisplayLatency
         RefreshDetails("source",bounds);
         using(var desktop=new SourceDesktop(bounds)) {
             foreach(int rate in new[]{30,60}) {
-                var methods=new[]{"compositor","DXGI","GDI","WGC","WGC-full","DXGI-full"};
+                var methods=new[]{"compositor","production","GDI","WGC","WGC-full","DXGI-full"};
                 foreach(string path in methods.Concat(methods.Reverse())) {
                     diagnosticEpoch++;
-                    bool compositor=path!="DXGI" && path!="GDI";
+                    bool compositor=path!="production" && path!="GDI";
                     int backend=path=="compositor" ? 1 : path=="WGC" ? 2 : path=="WGC-full" ? 3 : path=="DXGI-full" ? 4 : 0;
                     Observer selected;
                     try { selected=new Observer(bounds,bounds.Size,compositor,backend); }
                     catch(NotSupportedException e) { Console.WriteLine("SOURCE CAPACITY unavailable={0} rate={1} reason={2}",path,rate,e.Message); continue; }
                     using(var frame=compositor ? null : (IDisposable)Activator.CreateInstance(type,Instance,null,
-                            new object[]{bounds,path=="DXGI",bounds.Size},null))
+                            new object[]{bounds,path=="production",bounds.Size},null))
                     using(var observer=selected) {
-                        if(frame!=null && (bool)type.GetProperty("HasGpuCapture",Instance).GetValue(frame,null)!=(path=="DXGI")) {
-                            Console.WriteLine("SOURCE CAPACITY unavailable={0} rate={1}",path,rate); continue;
-                        }
+                        string initialBackend=frame==null ? observer.Method : SourceBackend(type,frame);
                         var source=desktop.Window;
                         source.Invoke(new MethodInvoker(delegate {source.Reset(Scene.Scroll);}));
                         var target=new Point(bounds.Left+bounds.Width/4,bounds.Top+bounds.Height/2);
@@ -1091,10 +1096,11 @@ internal static class DisplayLatency
                         }
                         sender.Join();
                         for(int i=1;i<=Changes;i++) if(source.Received[i]>0) sourceTimes.Add(Ms(source.Received[i]-issued[i]));
-                        Console.WriteLine("SOURCE CAPACITY method={0} rate={1} version={2} resolution={3}x{4} issued={5} handled={6} observed={7} input_to_capture_p50_ms={8:F2} input_to_capture_p95_ms={9:F2} draw_to_capture_p50_ms={10} frame_gap_p95_ms={11:F2} read_call_p50_ms={12:F2} read_call_p95_ms={13:F2} input_to_handler_p50_ms={14:F2} observer_missed={15} actual_issue_hz={16:F2} present_stamp_p50={17} present_stamp_p95={18} present_stamp_before_issue={19}",
+                        Console.WriteLine("SOURCE CAPACITY method={0} rate={1} version={2} resolution={3}x{4} issued={5} handled={6} observed={7} input_to_capture_p50_ms={8:F2} input_to_capture_p95_ms={9:F2} draw_to_capture_p50_ms={10} frame_gap_p95_ms={11:F2} read_call_p50_ms={12:F2} read_call_p95_ms={13:F2} input_to_handler_p50_ms={14:F2} observer_missed={15} actual_issue_hz={16:F2} present_stamp_p50={17} present_stamp_p95={18} present_stamp_before_issue={19} backend_start={20} backend_end={21}",
                             path,rate,release.GetName().Version,bounds.Width,bounds.Height,Changes,sourceTimes.Count,delays.Count,
                             P(delays,.5),P(delays,.95),PercentileOrNA(postDraw,.5),P(intervals,.95),P(calls,.5),P(calls,.95),
-                            P(sourceTimes,.5),observer.Skipped,(Changes-1)*1000.0/Ms(issued[Changes]-issued[1]),PercentileOrNA(presentTimes,.5),PercentileOrNA(presentTimes,.95),earlyPresent);
+                            P(sourceTimes,.5),observer.Skipped,(Changes-1)*1000.0/Ms(issued[Changes]-issued[1]),PercentileOrNA(presentTimes,.5),PercentileOrNA(presentTimes,.95),earlyPresent,
+                            initialBackend,frame==null ? observer.Method : SourceBackend(type,frame));
                     }
                 }
             }
