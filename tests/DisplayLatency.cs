@@ -839,7 +839,7 @@ internal static class DisplayLatency
         string work=Environment.GetEnvironmentVariable("DUET_QA_SCENES");
         bool auditScroll=work=="integrity" || work=="trace";
         byte[] reference=auditScroll ? (byte[])source.Invoke(new Func<byte[]>(source.ReferenceDocument)) : null;
-        int auditFrames=0,auditExact=0,auditWrongCells=0,auditStrong=0,auditSerialRegressions=0,auditLatest=0;
+        int auditFrames=0,auditExact=0,auditWrongCells=0,auditStrong=0,auditSerialRegressions=0,auditLatest=0,auditColorEvidence=0;
         long auditStamp=0;
         bool keys=IsKey(scene) || scene==Scene.Click;
         int count=keys ? 32 : (rate==60 ? MaxChanges : Changes);
@@ -924,6 +924,8 @@ internal static class DisplayLatency
                     if(strong>auditStrong) auditStrong=strong;
                     if(cells!=0) auditWrongCells++;
                     if(cells!=0 && auditWrongCells<=2) observer.SaveScrollEvidence(reference,frame,pass,mode,auditWrongCells);
+                    if(cells==0 && strong!=0 && auditColorEvidence<2)
+                        observer.SaveScrollEvidence(reference,frame,pass,mode+"-rgb",++auditColorEvidence);
                     if(frame<auditLatest) auditSerialRegressions++;
                     auditLatest=frame;
                     Console.WriteLine("INTEGRITY FRAME pass={0} mode={1} serial={2} different_pixels={3} strong_pixels={4} wrong_grid_cells={5} rgb_sum={6}",
