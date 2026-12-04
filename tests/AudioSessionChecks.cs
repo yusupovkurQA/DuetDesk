@@ -97,11 +97,18 @@ internal static class AudioSessionChecks
         string id=Environment.GetEnvironmentVariable("DUET_TEST_CABLE_INSTANCE");
         Check(!String.IsNullOrEmpty(id) && id.StartsWith(@"ROOT\MEDIA\",StringComparison.OrdinalIgnoreCase),
             "An isolated PnP cable instance is required");
-        string command=(enabled?"Enable":"Disable")+"-PnpDevice -InstanceId $env:DUET_TEST_CABLE_INSTANCE -Confirm:$false -ErrorAction Stop";
-        var start=new ProcessStartInfo("powershell.exe","-NoProfile -NonInteractive -Command \""+command+"\""){UseShellExecute=false,CreateNoWindow=true};
+        string command=(enabled?"/enable-device ":"/disable-device ")+"\""+id+"\""+(enabled?"":" /force");
+        var start=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"pnputil.exe"),command){
+            UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true
+        };
         using(var p=Process.Start(start)){
+            p.OutputDataReceived+=delegate(object sender,DataReceivedEventArgs line){if(line.Data!=null)Console.WriteLine("PnP: "+line.Data);};
+            p.ErrorDataReceived+=delegate(object sender,DataReceivedEventArgs line){if(line.Data!=null)Console.Error.WriteLine("PnP: "+line.Data);};
+            p.BeginOutputReadLine();p.BeginErrorReadLine();
             if(!p.WaitForExit(30000)){p.Kill();throw new TimeoutException("Cable state did not change");}
-            Check(p.ExitCode==0,"Windows could not change cable PnP state");
+            p.WaitForExit();
+            Console.WriteLine("PnP {0} returned 0x{1:X8}",command,p.ExitCode);
+            Check(p.ExitCode==0 || p.ExitCode==3010,"Windows did not change cable PnP state");
         }
     }
     static void CableRoute(Assembly app,int route,string speakerPrefix=null){
@@ -110,7 +117,7 @@ internal static class AudioSessionChecks
         var pc=new Hardware(endpoint,true);var laptop=new Hardware(endpoint,false);
         pc.RealSink=route==0;laptop.RealSink=route==1;pc.RealSource=route==2 || route==4;
         laptop.RealSource=route==3;
-        if(route==3){pc.Sink.ListenHz=700;pc.Sink.RightHz=1100;}
+        if(route==3){pc.Sink.ListenHz=900;pc.Sink.RightHz=1700;}
         laptop.Sink.ListenHz=pc.RealSource?900:0;
         int port=AvailablePort();
         using(var crt=(X509Certificate2)Call(wire,null,"NewAudioHostCertificate"))
@@ -138,8 +145,9 @@ internal static class AudioSessionChecks
                 using(var source=new AudioEndpointChecks.Source(900,900))
                     Wait(()=>laptop.Sink.DetectedTone>=previous+12,"Restored Windows microphone failed in the same session");
             }else if(route==3){
-                using(var source=new AudioEndpointChecks.Source(700,1100,speakerPrefix))
-                    Wait(()=>pc.Sink.DetectedTone>=12,"Laptop desktop loopback did not reach PC via TLS with expected L/R spectra");
+                try{Wait(()=>pc.Sink.DetectedTone>=12,"Laptop desktop loopback did not reach PC via TLS with expected L/R spectra");}
+                finally{Console.WriteLine("External source {0}, received blocks {1}, verified stereo blocks {2}",
+                    speakerPrefix,pc.Sink.Blocks,pc.Sink.DetectedTone);}
             }else if(route==2){
                 using(var source=new AudioEndpointChecks.Source(900,900))
                     Wait(()=>laptop.Sink.DetectedTone>=12,"PC WASAPI mic could not deliver known tone over TLS to host");
@@ -149,7 +157,7 @@ internal static class AudioSessionChecks
                     Check(record.WaitTone(route==0?700:900,route==0?1100:900,5000),"Windows recording endpoint did not detect expected network tone, route "+route);
             }
             Call(viewer,v,"Stop");
-            Console.WriteLine("OS TLS AUDIO PASS: "+new[]{"stereo 700/1100 Hz reached PC default playback and independent L/R recorder","PC mono 900 Hz reached separate Windows recording API on laptop CABLE Output","generated Windows mic signal reached remote host via actual PC WASAPI capture","independent speaker 700/1100 Hz captured by laptop WASAPI loopback and detected on peer via TLS","Windows PnP removal closed microphone while stereo continued; microphone recovered at 900 Hz after re-enumeration"}[route]);
+            Console.WriteLine("OS TLS AUDIO PASS: "+new[]{"stereo 700/1100 Hz reached PC default playback and independent L/R recorder","PC mono 900 Hz reached separate Windows recording API on laptop CABLE Output","generated Windows mic signal reached remote host via actual PC WASAPI capture","independent speaker 900/1700 Hz captured by laptop WASAPI loopback and detected on peer via TLS","Windows PnP removal closed microphone while stereo continued; microphone recovered at 900 Hz after re-enumeration"}[route]);
         }
     }
     static void Run(Assembly app,bool legacy){

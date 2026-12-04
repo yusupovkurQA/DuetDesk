@@ -27,9 +27,10 @@ internal static class LoopbackEndpointChecks
         catch(COMException error) {if(error.HResult==unchecked((int)0x80070490))return null;throw;}
     }
 
-    static MemoryStream MakeStereoWave()
+    static MemoryStream MakeStereoWave(int seconds=9)
     {
-        const int rate=44100, frames=rate*9;
+        const int rate=44100;
+        int frames=rate*seconds;
         var stream=new MemoryStream();
         var w=new BinaryWriter(stream);
         w.Write(0x46464952); w.Write(36+frames*4); w.Write(0x45564157);
@@ -110,12 +111,25 @@ internal static class LoopbackEndpointChecks
                 CheckCaptured(release,all);
                 var test=new ProcessStartInfo {
                     FileName="pwsh.exe", UseShellExecute=false, CreateNoWindow=true,
+                    RedirectStandardOutput=true, RedirectStandardError=true,
                     Arguments="-NoLogo -NoProfile -File \""+Path.GetFullPath(args[2])+"\" -CurrentExe \""+
                         Path.GetFullPath(args[0])+"\" -Loopback \""+args[3]+"\""
                 };
-                using(var session=Process.Start(test)) {
+                // Play in the ordinary Windows desktop while the remote viewer and
+                // host run together on their own private desktop in a separate process.
+                using(var tone=MakeStereoWave(40))
+                using(var wave=new WaveFileReader(tone))
+                using(var speaker=all.GetDevice(renderId))
+                using(var player=new WasapiOut(speaker,AudioClientShareMode.Shared,false,40)) {
+                    player.Init(wave);player.Play();
+                    using(var session=Process.Start(test)) {
+                    session.OutputDataReceived+=delegate(object sender,DataReceivedEventArgs line){if(line.Data!=null)Console.WriteLine(line.Data);};
+                    session.ErrorDataReceived+=delegate(object sender,DataReceivedEventArgs line){if(line.Data!=null)Console.Error.WriteLine(line.Data);};
+                    session.BeginOutputReadLine();session.BeginErrorReadLine();
                     if(!session.WaitForExit(150000)) { session.Kill(); throw new TimeoutException("Loopback TLS fixture timeout."); }
+                    session.WaitForExit();
                     if(session.ExitCode!=0) throw new IOException("Loopback TLS fixture failed.");
+                    }
                 }
             } finally {
                 for(int role=0;role<3;role++)if(old[role]!=null)policy.SetDefaultEndpoint(old[role],role);
