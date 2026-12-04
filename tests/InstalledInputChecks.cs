@@ -42,8 +42,12 @@ internal static class InstalledInputChecks
             FormBorderStyle = FormBorderStyle.None;
             TopMost = true;
             AutoScaleMode = AutoScaleMode.None;
-            Bounds = new Rectangle(display.Left + (display.Width - 340) / 2,
-                                   display.Top + (display.Height - 210) / 2, 340, 210);
+            // Cover the negotiated screen for a deterministic dirty rectangle even when the
+            // taskbar clock or a runner notification changes behind this disposable fixture.
+            Bounds = display;
+            var panel = new Panel();
+            panel.SetBounds((display.Width-340)/2,(display.Height-210)/2,340,210);
+            Controls.Add(panel);
             BackColor = Color.White;
             Indicator.SetBounds(18, 18, 95, 74);
             Indicator.BackColor = Initial[index];
@@ -57,7 +61,7 @@ internal static class InstalledInputChecks
                 Dragging = false;
                 Drag.Capture = false;
             };
-            Controls.AddRange(new Control[] { Indicator, Edit, Drag });
+            panel.Controls.AddRange(new Control[] { Indicator, Edit, Drag });
         }
         internal static Point Center(Control control)
         {
@@ -334,6 +338,7 @@ internal static class InstalledInputChecks
                 InstalledViewerChecks.PrivateDesktop(delegate{
                     var displays=Screen.AllScreens.OrderByDescending(s=>s.Primary).ThenBy(s=>s.Bounds.Left).ThenBy(s=>s.Bounds.Top).ToArray();
                     InstalledViewerChecks.CheckSessions(file,displays,modern);
+                    if(displays.Length>1)InstalledViewerChecks.CheckSessions(file,displays.Take(1).ToArray(),modern,true);
                 });
                 return 0;
             }catch(Exception e){Console.Error.WriteLine(e);return 1;}
@@ -364,7 +369,9 @@ internal static class InstalledInputChecks
                     if (physical == 1) InstalledViewerChecks.CheckSingleHostButton(path);
                     InstalledViewerChecks.CheckSessions(path, screens, fast);
                 }
-                foreach (int requested in legacy ? new[]{2} : new[]{1,2}) {
+                // A 1.1 viewer can still use the installed 1.2 host.
+                foreach(bool useFast in fast ? new[]{true,false} : new[]{false})
+                foreach(int requested in legacy ? new[]{2} : fast && !useFast ? new[]{1} : new[]{1,2}) {
                     if (legacy && physical != 2) throw new Exception("Legacy input test expects two monitors.");
                     int count=Math.Min(requested,physical);
                     using (var first = new Surface(0,screens[0].Bounds))
@@ -375,8 +382,8 @@ internal static class InstalledInputChecks
                         first.Activate();
                         SetForegroundWindow(first.Handle);
                         Until(delegate { return Ours(GetForegroundWindow()); }, "Own test form never acquired foreground.");
-                        RunInstalled(path,offered,requested,legacy,fast);
-                        Console.WriteLine("HOST MODE PASS: OS="+physical+" requested="+requested+" negotiated="+count+" JPEG, click, typing and drag");
+                        RunInstalled(path,offered,requested,legacy,useFast);
+                        Console.WriteLine("HOST MODE PASS: OS="+physical+" requested="+requested+" negotiated="+count+" protocol="+(legacy?"DUET1":useFast?"DUET3":"DUET2")+" JPEG, click, typing and drag");
                     }
                 }
             }

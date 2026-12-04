@@ -116,7 +116,7 @@ internal static class InstalledViewerChecks
     }
 
     // Exercise the viewer from the supplied production binary; all outbound input terminates at the fixture.
-    internal static void CheckSessions(string path,Screen[] screens,bool fast)
+    internal static void CheckSessions(string path,Screen[] screens,bool fast,bool simulatedLocal=false)
     {
         var assembly=Assembly.LoadFrom(path);
         var wire=assembly.GetType("DuetDesk.Wire",true);
@@ -133,9 +133,13 @@ internal static class InstalledViewerChecks
                 var captured=new Received();
                 string last="";
                 Exception peerError=null;
+                var log=new Action<string>(s=>last=s);
+                var arguments=simulatedLocal
+                    ? new object[]{log,new Func<Rectangle[]>(()=>screens.Select(screen=>screen.Bounds).ToArray())}
+                    : new object[]{log};
                 using(var sendPatch=new ManualResetEvent(false))
                 using(var patchWritten=new ManualResetEvent(false))
-                using(var viewer=(IDisposable)Activator.CreateInstance(viewerType,Instance,null,new object[]{new Action<string>(s=>last=s)},null)){
+                using(var viewer=(IDisposable)Activator.CreateInstance(viewerType,Instance,null,arguments,null)){
                     var worker=new Thread(delegate() {
                         try {
                             using(var client=listener.AcceptTcpClient())
