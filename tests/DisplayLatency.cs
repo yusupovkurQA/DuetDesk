@@ -1012,7 +1012,7 @@ internal static class DisplayLatency
                         IntPtr pixels=frame==null ? IntPtr.Zero : (IntPtr)type.GetField("pixels",Instance).GetValue(frame);
                         long[] issued=new long[Changes+1];
                         var delays=new List<double>(); var postDraw=new List<double>(); var intervals=new List<double>();
-                        var calls=new List<double>(); var sourceTimes=new List<double>();
+                        var calls=new List<double>(); var sourceTimes=new List<double>(); var presentTimes=new List<double>(); int earlyPresent=0;
                         Func<int> read=delegate {
                             bool coherent;
                             int seq;
@@ -1039,22 +1039,26 @@ internal static class DisplayLatency
                             if(began>=start) calls.Add(Ms(end-began));
                             if(id>seen && id<=Changes && issued[id]>0) {
                                 long timestamp=frame==null ? observer.Timestamp : end;
-                                if(timestamp<issued[id]) throw new IOException("Source captured a state before issue.");
+                                if(frame==null) {
+                                    double present=Ms(timestamp-issued[id]);
+                                    presentTimes.Add(present);
+                                    if(present<0) earlyPresent++;
+                                }
                                 if(last>0) intervals.Add(Ms(timestamp-last));
                                 last=timestamp; seen=id;
-                                delays.Add(Ms(timestamp-issued[id]));
+                                delays.Add(Ms(end-issued[id]));
                                 long drawn=Interlocked.Read(ref source.Drawn[id]);
-                                if(drawn!=0) postDraw.Add(Ms(timestamp-drawn));
+                                if(drawn!=0) postDraw.Add(Ms(end-drawn));
                             }
                             if(end-start>Ticks(10000)) throw new IOException("Source did not reach final state: "+path+" "+seen);
                             if(seen<Changes) timer.Until(Now+Ticks(1));
                         }
                         sender.Join();
                         for(int i=1;i<=Changes;i++) if(source.Received[i]>0) sourceTimes.Add(Ms(source.Received[i]-issued[i]));
-                        Console.WriteLine("SOURCE CAPACITY method={0} rate={1} version={2} resolution={3}x{4} issued={5} handled={6} observed={7} input_to_capture_p50_ms={8:F2} input_to_capture_p95_ms={9:F2} draw_to_capture_p50_ms={10} frame_gap_p95_ms={11:F2} read_call_p50_ms={12:F2} read_call_p95_ms={13:F2} input_to_handler_p50_ms={14:F2} observer_missed={15} actual_issue_hz={16:F2}",
+                        Console.WriteLine("SOURCE CAPACITY method={0} rate={1} version={2} resolution={3}x{4} issued={5} handled={6} observed={7} input_to_capture_p50_ms={8:F2} input_to_capture_p95_ms={9:F2} draw_to_capture_p50_ms={10} frame_gap_p95_ms={11:F2} read_call_p50_ms={12:F2} read_call_p95_ms={13:F2} input_to_handler_p50_ms={14:F2} observer_missed={15} actual_issue_hz={16:F2} present_stamp_p50={17} present_stamp_p95={18} present_stamp_before_issue={19}",
                             path,rate,release.GetName().Version,bounds.Width,bounds.Height,Changes,sourceTimes.Count,delays.Count,
                             P(delays,.5),P(delays,.95),PercentileOrNA(postDraw,.5),P(intervals,.95),P(calls,.5),P(calls,.95),
-                            P(sourceTimes,.5),observer.Skipped,(Changes-1)*1000.0/Ms(issued[Changes]-issued[1]));
+                            P(sourceTimes,.5),observer.Skipped,(Changes-1)*1000.0/Ms(issued[Changes]-issued[1]),PercentileOrNA(presentTimes,.5),PercentileOrNA(presentTimes,.95),earlyPresent);
                     }
                 }
             }
