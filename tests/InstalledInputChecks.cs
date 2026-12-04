@@ -29,7 +29,7 @@ internal static class InstalledInputChecks
         internal readonly TextBox Edit = new TextBox();
         internal readonly Panel Indicator = new Panel();
         internal readonly Panel Drag = new Panel();
-        internal readonly Rectangle Display;
+        internal Rectangle Display { get; private set; }
         internal Point Sample;
         internal bool Clicked, Dragging;
         internal Point DragEnded = Point.Empty;
