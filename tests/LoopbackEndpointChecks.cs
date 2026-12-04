@@ -11,21 +11,6 @@ using NAudio.Wave;
 // playback path; the host capture comes from the unmodified installed release.
 internal static class LoopbackEndpointChecks
 {
-    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IDevices
-    {
-        void EnumAudioEndpoints(int flow, uint mask, out IntPtr list);
-        [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IDevice endpoint);
-    }
-
-    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IDevice
-    {
-        void Activate(ref Guid iid, uint context, IntPtr param, out IntPtr result);
-        void OpenPropertyStore(uint flags, out IntPtr store);
-        void GetId([MarshalAs(UnmanagedType.LPWStr)]out string id);
-    }
-
     // Test harness only. Save and restore Windows' default render endpoints.
     [ComImport, Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IPolicy
@@ -36,12 +21,10 @@ internal static class LoopbackEndpointChecks
         void SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)]string id, int role);
     }
 
-    static string Default(IDevices all, int role)
+    static string Default(MMDeviceEnumerator all, int role)
     {
-        IDevice device;
-        if(all.GetDefaultAudioEndpoint(0,role,out device)<0 || device==null) return null;
-        try { string id; device.GetId(out id); return id; }
-        finally {Marshal.ReleaseComObject(device);}
+        try {using(var endpoint=all.GetDefaultAudioEndpoint(DataFlow.Render,(Role)role)) return endpoint.ID;}
+        catch(COMException error) {if(error.HResult==unchecked((int)0x80070490))return null;throw;}
     }
 
     static MemoryStream MakeStereoWave()
@@ -73,14 +56,13 @@ internal static class LoopbackEndpointChecks
         return energy<frames*9 ? 0 : 2*(cosine*cosine+sine*sine)/(energy*frames);
     }
 
-    static void CheckCaptured(Assembly release)
+    static void CheckCaptured(Assembly release, MMDeviceEnumerator endpoints)
     {
         var type=release.GetType("DuetDesk.AudioDevice",true);
         var open=type.GetMethod("Open",BindingFlags.Static|BindingFlags.NonPublic);
         var read=type.GetMethod("Read");
         using(var tone=MakeStereoWave())
         using(var wave=new WaveFileReader(tone))
-        using(var endpoints=new MMDeviceEnumerator())
         using(var output=endpoints.GetDefaultAudioEndpoint(DataFlow.Render,NAudio.CoreAudioApi.Role.Multimedia))
         using(var player=new WasapiOut(output,AudioClientShareMode.Shared,false,40))
         using(var host=(IDisposable)open.Invoke(null,new object[]{true,false})) {
@@ -115,7 +97,7 @@ internal static class LoopbackEndpointChecks
         try {
             Assembly release=Assembly.LoadFrom(Path.GetFullPath(args[0]));
             string renderId=args[1];
-            var all=(IDevices)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")));
+            var all=new MMDeviceEnumerator();
             var policy=(IPolicy)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")));
             string[] old={Default(all,0),Default(all,1),Default(all,2)};
             try {
@@ -125,7 +107,7 @@ internal static class LoopbackEndpointChecks
                 for(int i=0;i<60 && (!ids.Equals(Default(all,0),renderId) || !ids.Equals(Default(all,1),renderId));i++)Thread.Sleep(100);
                 if(!ids.Equals(Default(all,0),renderId) || !ids.Equals(Default(all,1),renderId))
                     throw new IOException("Windows did not select test output "+renderId+"; console="+Default(all,0)+" multimedia="+Default(all,1));
-                CheckCaptured(release);
+                CheckCaptured(release,all);
                 var test=new ProcessStartInfo {
                     FileName="pwsh.exe", UseShellExecute=false, CreateNoWindow=true,
                     Arguments="-NoLogo -NoProfile -File \""+Path.GetFullPath(args[2])+"\" -CurrentExe \""+
@@ -137,7 +119,7 @@ internal static class LoopbackEndpointChecks
                 }
             } finally {
                 for(int role=0;role<3;role++)if(old[role]!=null)policy.SetDefaultEndpoint(old[role],role);
-                Marshal.ReleaseComObject(policy); Marshal.ReleaseComObject(all);
+                Marshal.ReleaseComObject(policy); all.Dispose();
             }
             return 0;
         } catch(Exception e) {Console.Error.WriteLine(e);return 1;}

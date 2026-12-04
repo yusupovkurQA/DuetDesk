@@ -80,8 +80,24 @@ internal static class AudioEndpointChecks
             }
             var api=Reference.GetType("AudioReference",true);var deadline=Stopwatch.StartNew();while(!(bool)Call(api,null,"Available") && deadline.ElapsedMilliseconds<12000)Thread.Sleep(500);
             Check((bool)Call(api,null,"Available"),"Test endpoints not activated");
-            using(var record=new Recording())using(var generator=new Source(700,1100))
-                Check(record.WaitTone(700,1100,5000),"Independent reference loop failed");
+            try{
+                using(var record=new Recording())using(var generator=new Source(700,1100))
+                    Check(record.WaitTone(700,1100,5000),"Independent reference loop failed");
+            }catch{
+                // Distinguish permissions on recording from a machine without a working audio engine.
+                try{using(new Source(700,1100)){Thread.Sleep(150);}
+                    Console.WriteLine("Independent render probe opened a WASAPI stream.");
+                }catch(Exception ex){Console.Error.WriteLine("Independent render probe: "+ex.GetBaseException());}
+                if(args.Length>1){
+                    var device=Assembly.LoadFrom(Path.GetFullPath(args[1])).GetType("DuetDesk.AudioDevice",true);
+                    foreach(bool capture in new[]{false,true})foreach(bool mic in new[]{false,true}){
+                        try{using((IDisposable)Call(device,null,"Open",capture,mic)){}
+                            Console.WriteLine("Native probe capture={0} mic={1} opened.",capture,mic);}
+                        catch(Exception ex){Console.Error.WriteLine("Native probe capture={0} mic={1}: {2}",capture,mic,ex.GetBaseException().Message);}
+                    }
+                }
+                throw;
+            }
             Console.WriteLine("OS CABLE PASS: independently generated 700/1100 Hz reached Windows recorder on separate L/R channels.");
             if(args.Length<2)return 0;
             var t=Assembly.LoadFrom(Path.GetFullPath(args[1])).GetType("DuetDesk.AudioDevice",true);

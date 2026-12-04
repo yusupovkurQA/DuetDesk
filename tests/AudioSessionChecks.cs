@@ -28,8 +28,8 @@ internal static class AudioSessionChecks
 
     sealed class Counter
     {
-        internal int Active, Opens, Blocks, Mismatch, DetectedTone, ListenHz, RightHz;
-        internal bool Fail;
+        internal int Active, Opens, Blocks, Mismatch, DetectedTone, ListenHz, RightHz, LastSequence;
+        internal volatile bool Fail, Removed;
         internal byte[] Samples;
     }
     sealed class Probe : RealProxy
@@ -40,13 +40,24 @@ internal static class AudioSessionChecks
             var m=(IMethodCallMessage)message;
             object result=null;
             if(m.MethodName=="Dispose")Interlocked.Decrement(ref state.Active);
-            else if(m.MethodName=="Read" && capture){Thread.Sleep(10);result=state.Samples;Interlocked.Increment(ref state.Blocks);}
+            else if(state.Removed)throw new IOException("QA audio device disconnected in use");
+            else if(m.MethodName=="Read" && capture){
+                Thread.Sleep(10);
+                var bytes=(byte[])state.Samples.Clone();
+                int sequence=Interlocked.Increment(ref state.Blocks);
+                bytes[0]=(byte)sequence;bytes[1]=(byte)(sequence>>8);result=bytes;
+            }
             else if(m.MethodName=="Write" && !capture){
                 var bytes=(byte[])m.GetArg(0);
                 int channels=state.RightHz==0?1:2;
                 if(state.ListenHz!=0 && AudioEndpointChecks.Matches(bytes,channels,0,state.ListenHz) &&
                     (channels==1 || AudioEndpointChecks.Matches(bytes,2,1,state.RightHz)))Interlocked.Increment(ref state.DetectedTone);
-                if(!state.Samples.SequenceEqual(bytes))Interlocked.Increment(ref state.Mismatch);
+                if(state.ListenHz==0){
+                    int sequence=bytes[0]|(bytes[1]<<8);
+                    if(bytes.Length!=state.Samples.Length || sequence<=state.LastSequence ||
+                        !state.Samples.Skip(2).SequenceEqual(bytes.Skip(2)))Interlocked.Increment(ref state.Mismatch);
+                    state.LastSequence=sequence;
+                }
                 Interlocked.Increment(ref state.Blocks);
             }else throw new Exception("Unexpected QA device method "+m.MethodName);
             return new ReturnMessage(result,null,0,m.LogicalCallContext,m);
@@ -182,6 +193,37 @@ internal static class AudioSessionChecks
                 voice=laptop.Sink.Blocks;
                 Call(viewer,v,"SetAudioOptions",true,true);
                 Wait(()=>laptop.Sink.Blocks>voice+6 && pc.Sink.Active>0,"Microphone did not recover after device became available");
+                Call(viewer,v,"SetAudioOptions",false,true);
+                Wait(()=>pc.Sink.Active+laptop.Source.Active==0,"Desktop sound did not switch off independently");
+                pc.Sink.Fail=true;int receiverOpens=pc.Sink.Opens, desktopOpens=laptop.Source.Opens;
+                voice=laptop.Sink.Blocks;
+                Call(viewer,v,"SetAudioOptions",true,true);
+                Wait(()=>pc.Sink.Opens>receiverOpens && laptop.Sink.Blocks>voice+6,"Headphone failure blocked the microphone");
+                Check(laptop.Source.Opens==desktopOpens && WindowVisible(),"Laptop captured without a working PC output");
+                Call(viewer,v,"SetAudioOptions",false,false);
+                Wait(()=>pc.Source.Active+laptop.Sink.Active==0,"Microphone remained open");
+                pc.Source.Fail=true;micOpens=pc.Source.Opens;
+                Call(viewer,v,"SetAudioOptions",true,true);
+                Wait(()=>pc.Source.Opens>micOpens && laptop.Sink.Active==0,"Missing PC microphone did not release its remote sink");
+                Check(WindowVisible() && pc.Source.Active+pc.Sink.Active+laptop.Source.Active+laptop.Sink.Active==0,
+                    "Desktop unavailable after both PC audio devices failed");
+                pc.Sink.Fail=false;pc.Source.Fail=false;
+                Call(viewer,v,"SetAudioOptions",false,false);
+                Call(viewer,v,"SetAudioOptions",true,true);
+                voice=laptop.Sink.Blocks;sound=pc.Sink.Blocks;
+                Wait(()=>laptop.Sink.Blocks>voice+5 && pc.Sink.Blocks>sound+5,"Restoring PC audio devices failed");
+                pc.Source.Removed=true;sound=pc.Sink.Blocks;
+                Wait(()=>pc.Source.Active+laptop.Sink.Active==0 && pc.Sink.Blocks>sound+6,
+                    "Unplugging the active PC microphone did not release its route independently");
+                pc.Source.Removed=false;Call(viewer,v,"SetAudioOptions",true,false);Call(viewer,v,"SetAudioOptions",true,true);
+                voice=laptop.Sink.Blocks;
+                Wait(()=>laptop.Sink.Blocks>voice+6,"Reconnected PC microphone did not resume");
+                pc.Sink.Removed=true;voice=laptop.Sink.Blocks;
+                Wait(()=>pc.Sink.Active+laptop.Source.Active==0 && laptop.Sink.Blocks>voice+6,
+                    "Unplugging the active headset did not release its route independently");
+                pc.Sink.Removed=false;Call(viewer,v,"SetAudioOptions",false,true);Call(viewer,v,"SetAudioOptions",true,true);
+                sound=pc.Sink.Blocks;
+                Wait(()=>pc.Sink.Blocks>sound+6 && WindowVisible(),"Reconnected headset did not resume");
                 // Simulate network loss on the main control socket only. Deliberately
                 // keep the companion socket intact to check session-bound teardown.
                 object primary=viewer.GetField("current",Methods).GetValue(v);
