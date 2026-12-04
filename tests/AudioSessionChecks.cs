@@ -53,10 +53,14 @@ internal static class AudioSessionChecks
                 if(state.ListenHz!=0 && AudioEndpointChecks.Matches(bytes,channels,0,state.ListenHz) &&
                     (channels==1 || AudioEndpointChecks.Matches(bytes,2,1,state.RightHz)))Interlocked.Increment(ref state.DetectedTone);
                 if(state.ListenHz==0){
-                    int sequence=bytes[0]|(bytes[1]<<8);
-                    if(bytes.Length!=state.Samples.Length || sequence<=state.LastSequence ||
-                        !state.Samples.Skip(2).SequenceEqual(bytes.Skip(2)))Interlocked.Increment(ref state.Mismatch);
-                    state.LastSequence=sequence;
+                    int size=state.Samples.Length;
+                    if(bytes.Length!=size && bytes.Length!=size*2)Interlocked.Increment(ref state.Mismatch);
+                    else for(int offset=0;offset<bytes.Length;offset+=size){
+                        int sequence=bytes[offset]|(bytes[offset+1]<<8);
+                        if(sequence<=state.LastSequence || !state.Samples.Skip(2).SequenceEqual(bytes.Skip(offset+2).Take(size-2)))
+                            Interlocked.Increment(ref state.Mismatch);
+                        state.LastSequence=sequence;
+                    }
                 }
                 Interlocked.Increment(ref state.Blocks);
             }else throw new Exception("Unexpected QA device method "+m.MethodName);
