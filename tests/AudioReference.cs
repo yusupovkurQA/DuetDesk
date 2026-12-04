@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
@@ -9,6 +10,37 @@ using NAudio.Wave;
 // Independent shared-mode WASAPI implementation, only for the disposable audio VM.
 public static class AudioReference
 {
+    // Same per-endpoint enable/disable state exposed by Windows Sound settings.
+    [ComImport, Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicy {
+        void GetMixFormat(); void GetDeviceFormat(); void ResetDeviceFormat(); void SetDeviceFormat();
+        void GetProcessingPeriod(); void SetProcessingPeriod(); void GetShareMode(); void SetShareMode();
+        void GetPropertyValue(); void SetPropertyValue(); void SetDefaultEndpoint();
+        [PreserveSig] int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)]string id,[MarshalAs(UnmanagedType.Bool)]bool visible);
+    }
+    public static void SetRecordingEndpointEnabled(bool enabled){
+        string id=Environment.GetEnvironmentVariable("DUET_TEST_RECORDING_ID");
+        if(Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted" ||
+            String.IsNullOrEmpty(id) || !id.StartsWith("{0.0.1.",StringComparison.Ordinal))throw new IOException("Expected isolated capture endpoint");
+        var policy=(IPolicy)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")));
+        try {
+            int hr=policy.SetEndpointVisibility(id,enabled);
+            Console.WriteLine("OS capture endpoint {0} enabled={1}, HRESULT=0x{2:X8}",id,enabled,hr);
+            Marshal.ThrowExceptionForHR(hr);
+            using(var all=new MMDeviceEnumerator()){
+                var elapsed=Stopwatch.StartNew();
+                while(elapsed.ElapsedMilliseconds<8000){
+                    using(var port=all.GetDevice(id)){
+                        if(port.State==(enabled?DeviceState.Active:DeviceState.Disabled)){
+                            Console.WriteLine("OS capture endpoint reported state "+port.State);return;
+                        }
+                    }
+                    Thread.Sleep(100);
+                }
+            }
+            throw new IOException("Target recording endpoint did not change state.");
+        } finally {Marshal.ReleaseComObject(policy);}
+    }
     static MMDevice Find(bool recording,string prefix){
         using(var enumerator=new MMDeviceEnumerator()){
             var endpoints=enumerator.EnumerateAudioEndPoints(recording?DataFlow.Capture:DataFlow.Render,DeviceState.Active);

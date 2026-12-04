@@ -87,8 +87,14 @@ if ($CurrentExe) {
         $_.FriendlyName -eq 'VB-Audio Virtual Cable' -and $_.InstanceId -like 'ROOT\MEDIA\*' -and
         @( (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds').Data ) -contains 'VBAudioVACWDM'
     })
-    if ($cable.Count -ne 1){throw 'Expected one positively identified test cable for the removal check.'}
-    $env:DUET_TEST_CABLE_INSTANCE=$cable[0].InstanceId
-    try { & (Join-Path $PSScriptRoot 'Test-AudioSession.ps1') -CurrentExe $CurrentExe -HotUnplug }
-    finally { Remove-Item Env:\DUET_TEST_CABLE_INSTANCE }
+    if ($cable.Count -ne 1){throw 'Expected one positively identified test cable.'}
+    $prefix='SWD\MMDEVAPI\'
+    $recording=@(Get-PnpDevice -Class AudioEndpoint -PresentOnly | Where-Object {
+        $_.InstanceId.StartsWith($prefix+'{0.0.1.',[StringComparison]::OrdinalIgnoreCase) -and
+        (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_Parent').Data -eq $cable[0].InstanceId
+    })
+    if($recording.Count -ne 1){throw 'Expected one capture endpoint attached to the signed cable.'}
+    $env:DUET_TEST_RECORDING_ID=$recording[0].InstanceId.Substring($prefix.Length)
+    try { & (Join-Path $PSScriptRoot 'Test-AudioSession.ps1') -CurrentExe $CurrentExe -EndpointToggle }
+    finally { Remove-Item Env:\DUET_TEST_RECORDING_ID }
 }

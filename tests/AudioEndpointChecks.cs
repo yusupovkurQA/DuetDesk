@@ -51,6 +51,9 @@ internal static class AudioEndpointChecks
         public void Dispose(){source.Dispose();}
     }
     static object Call(Type t,object instance,string op,params object[] args){return t.GetMethod(op,Methods).Invoke(instance,args);}
+    internal static void SetRecordingEndpointEnabled(bool enabled){
+        Call(Reference.GetType("AudioReference",true),null,"SetRecordingEndpointEnabled",enabled);
+    }
     internal static void WaitAvailable(){
         var api=Reference.GetType("AudioReference",true);
         var deadline=Stopwatch.StartNew();
