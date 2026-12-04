@@ -75,6 +75,21 @@ internal static class AdaptiveDisplayChecks
     static bool Near(Color pixel, Color target)
     { return Math.Abs(pixel.R-target.R)+Math.Abs(pixel.G-target.G)+Math.Abs(pixel.B-target.B)<64; }
 
+    [DllImport("user32.dll",ExactSpelling=true)]
+    static extern IntPtr SendMessageW(IntPtr window,int message,IntPtr wp,IntPtr lp);
+    static void CheckDpiChange(Form window,Rectangle monitor,int dpi)
+    {
+        var proposed=Marshal.AllocHGlobal(16);
+        try {
+            // Windows suggests new window bounds in WM_DPICHANGED. A full-screen viewer
+            // should keep its physical output rectangle, including a monitor left of primary.
+            Marshal.Copy(new[]{monitor.Left+16,monitor.Top+24,monitor.Right+115,monitor.Bottom+87},0,proposed,4);
+            SendMessageW(window.Handle,0x02E0,new IntPtr(dpi|(dpi<<16)),proposed);
+            Application.DoEvents();
+            Check(window.Bounds==monitor && window.ClientSize==monitor.Size,"DPI transition changed physical monitor bounds");
+        } finally { Marshal.FreeHGlobal(proposed); }
+    }
+
     static void Pixels(Form window, Rectangle image)
     {
         using(var b=new Bitmap(window.ClientSize.Width,window.ClientSize.Height)) {
@@ -116,7 +131,10 @@ internal static class AdaptiveDisplayChecks
     {
         for(int i=0;i<local.Length;i++) {
             var window=Application.OpenForms.Cast<Form>().Single(f=>f.GetType().Name=="MonitorWindow" && f.Bounds==local[i]);
-            if(hints) Wait(()=>log.Has(12,i,local[i].Width,local[i].Height,ViewportHint),"Missing physical viewport hint "+i+" "+local[i]);
+            if(hints) {
+                Wait(()=>log.Has(12,i,local[i].Width,local[i].Height,ViewportHint),"Missing physical viewport hint "+i+" "+local[i]);
+                CheckDpiChange(window,local[i],i==0?144:192);
+            }
             // Dismiss the transient switch hint so it does not cover the test image or its borders.
             Call(window.GetType(),window,"SetHint",false);
             var image=Fit(native[i],local[i].Size);
