@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -19,6 +20,11 @@ internal static class DisplayDetailChecks
     static object Make(Type type,params object[] args){return Activator.CreateInstance(type,Members,null,args,null);}
     static object Call(Type type,object instance,string method,params object[] args){
         return type.GetMethod(method,Members).Invoke(instance,args);
+    }
+
+    static byte[] CanvasPixels(IntPtr bits) {
+        GdiFlush();
+        var rgb=new byte[Width*Height*4];Marshal.Copy(bits,rgb,0,rgb.Length);return rgb;
     }
 
     static void Draw(Bitmap image,bool mixed)
@@ -62,6 +68,7 @@ internal static class DisplayDetailChecks
                 ft.GetField("ScrollSupported",Members).SetValue(flow,true);
                 ft.GetField("PatchListSupported",Members).SetValue(flow,true);
                 int packets=0;long wireBytes=0;
+                var bits=(IntPtr)ct.GetField("bits",Members).GetValue(canvas);
                 for(int i=0;i<65;i++) {
                     if(i==1) Thread.Sleep(520);
                     stream.SetLength(0);stream.Position=0;
@@ -73,19 +80,21 @@ internal static class DisplayDetailChecks
                         var reader=new BinaryReader(stream);int kind=reader.ReadByte();reader.ReadByte();
                         int seq=reader.ReadInt32();var wireSize=new Size(reader.ReadInt32(),reader.ReadInt32());
                         if(wireSize!=Size)throw new Exception("Stable desktop is downscaled");
+                        var before=i!=0 && modern ? CanvasPixels(bits) : null;
                         using(var frame=(IDisposable)Call(vt,null,"Read",reader,kind,wireSize,seq,i==0?Size.Empty:Size))
                             Call(ct,canvas,"Apply",frame);
+                        if(before!=null && before.SequenceEqual(CanvasPixels(bits)))
+                            throw new Exception("Idle refinement retransmitted identical pixels");
                         Call(ft,flow,"Control",13,0,0,0,seq);
                     }
                     if(i==0 && !sent)throw new Exception("No first frame");
                     if(i==0 || i==64){
-                        GdiFlush();
-                        var rgb=new byte[Width*Height*4];Marshal.Copy((IntPtr)ct.GetField("bits",Members).GetValue(canvas),rgb,0,rgb.Length);
+                        var rgb=CanvasPixels(bits);
                         if(snapshots!=null && i==0 && !mixed) {
                             Directory.CreateDirectory(snapshots);
                             var area=new Rectangle(8,15,515,48);
                             using(var original=desktop.Clone(area,PixelFormat.Format24bppRgb))
-                            using(var view=new Bitmap(Width,Height,Width*4,PixelFormat.Format32bppRgb,(IntPtr)ct.GetField("bits",Members).GetValue(canvas)))
+                            using(var view=new Bitmap(Width,Height,Width*4,PixelFormat.Format32bppRgb,bits))
                             using(var received=view.Clone(area,PixelFormat.Format24bppRgb)) {
                                 original.Save(Path.Combine(snapshots,"original.png"),ImageFormat.Png);
                                 received.Save(Path.Combine(snapshots,app.GetName().Version+".png"),ImageFormat.Png);
