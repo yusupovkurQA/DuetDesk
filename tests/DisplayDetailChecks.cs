@@ -43,7 +43,7 @@ internal static class DisplayDetailChecks
         GdiFlush();
     }
 
-    static void Run(Assembly app,bool mixed)
+    static void Run(Assembly app,bool mixed,string snapshots)
     {
         var source=new byte[Height*Stride];var pin=GCHandle.Alloc(source,GCHandleType.Pinned);
         var ft=app.GetType("DuetDesk.VideoFlow",true);var et=app.GetType("DuetDesk.FrameEncoder",true);
@@ -81,6 +81,16 @@ internal static class DisplayDetailChecks
                     if(i==0 || i==64){
                         GdiFlush();
                         var rgb=new byte[Width*Height*4];Marshal.Copy((IntPtr)ct.GetField("bits",Members).GetValue(canvas),rgb,0,rgb.Length);
+                        if(snapshots!=null && i==0 && !mixed) {
+                            Directory.CreateDirectory(snapshots);
+                            var area=new Rectangle(8,15,515,48);
+                            using(var original=desktop.Clone(area,PixelFormat.Format24bppRgb))
+                            using(var view=new Bitmap(Width,Height,Width*4,PixelFormat.Format32bppRgb,(IntPtr)ct.GetField("bits",Members).GetValue(canvas)))
+                            using(var received=view.Clone(area,PixelFormat.Format24bppRgb)) {
+                                original.Save(Path.Combine(snapshots,"original.png"),ImageFormat.Png);
+                                received.Save(Path.Combine(snapshots,app.GetName().Version+".png"),ImageFormat.Png);
+                            }
+                        }
                         int bad=0,max=0,colored=0;long error=0;int xLimit=mixed?384:Width;
                         for(int y=0;y<Height;y++)for(int x=0;x<xLimit;x++){
                             bool equal=true;int raw=y*Stride+x*3, dst=(y*Width+x)*4;
@@ -92,14 +102,15 @@ internal static class DisplayDetailChecks
                         Console.WriteLine("RGB version={0} scene={1} phase={2} checked={3} different={4} mean={5:F4} max={6} packets={7} bytes={8}",
                             app.GetName().Version,mixed?"mixed-text-region":"office",i==0?"first":"settled",xLimit*Height,bad,
                             (double)error/(3*xLimit*Height),max,packets,wireBytes);
-                        if(modern && (!mixed || i==64) && bad!=0)throw new Exception("Text did not reconstruct exactly");
+                        if(modern && bad!=0)throw new Exception("Text did not reconstruct exactly");
                     }
                 }
             }
         } finally {pin.Free();}
     }
     static int Main(string[] args){
-        try { var assembly=Assembly.LoadFrom(Path.GetFullPath(args[0]));Run(assembly,false);Run(assembly,true);return 0; }
+        try { var assembly=Assembly.LoadFrom(Path.GetFullPath(args[0]));var snapshots=args.Length>1 ? args[1] : null;
+            Run(assembly,false,snapshots);Run(assembly,true,snapshots);return 0; }
         catch(Exception e){Console.Error.WriteLine(e);return 1;}
     }
 }
