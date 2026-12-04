@@ -72,6 +72,7 @@ internal static class InstalledViewerChecks
 
     static readonly Rectangle Canvas = new Rectangle(0,0,320,180), Patch = new Rectangle(144,72,48,40);
     static readonly Color[] Changes = {Color.Turquoise, Color.Gold};
+    static readonly Color[] Restored = {Color.Salmon, Color.SteelBlue};
     static void SendFrame(BinaryWriter writer, bool fast, int i, int sequence, Rectangle rect, Color color)
     {
         byte[] data = Frame(color,rect.Size);
@@ -102,10 +103,11 @@ internal static class InstalledViewerChecks
     sealed class Received
     {
         readonly List<int[]> events = new List<int[]>();
-        internal void Add(BinaryReader reader)
+        internal int Add(BinaryReader reader)
         {
             var packet = new[]{(int)reader.ReadByte(),reader.ReadInt32(),reader.ReadInt32(),reader.ReadInt32(),reader.ReadInt32()};
             lock(events) events.Add(packet);
+            return packet[0];
         }
         internal bool Has(int kind,int index=0,int detail=0)
         {lock(events) return events.Any(p=>p[0]==kind && p[1]==index && p[2]==0 && p[3]==0 && p[4]==detail);}
@@ -160,7 +162,11 @@ internal static class InstalledViewerChecks
                                     patchWritten.Set();
                                 }
                                 var reader=new BinaryReader(stream);
-                                while(true)captured.Add(reader);
+                                while(true) {
+                                    int kind=captured.Add(reader);
+                                    if(fast && kind==15)
+                                        for(int i=0;i<negotiated;i++)SendFrame(writer,true,i,3,Canvas,Restored[i]);
+                                }
                             }
                         }catch(EndOfStreamException){}
                          catch(IOException e){if(!(e.InnerException is SocketException))peerError=e;}
@@ -169,17 +175,19 @@ internal static class InstalledViewerChecks
                     worker.Start();
                     try{
                         start.Invoke(viewer,new object[]{"127.0.0.1",port,"173921",pin,requested});
-                        Func<bool,bool> viewsMatch=changed=>{
+                        Func<int,bool> viewsMatch=stage=>{
                             if(peerError!=null)throw new IOException("TLS fixture failed",peerError);
                             var views=Windows();
                             if(views.Length!=negotiated) return false;
                             for(int i=0;i<negotiated;i++){
                                 var form=views.SingleOrDefault(f=>f.Bounds==screens[i].Bounds);
-                                if(form==null || !form.Visible || !Shows(form,changed?Changes[i]:Colors[i],Colors[i]))return false;
+                                Color centerPixel=stage==2 ? Restored[i] : stage==1 ? Changes[i] : Colors[i];
+                                Color surrounding=stage==2 ? Restored[i] : Colors[i];
+                                if(form==null || !form.Visible || !Shows(form,centerPixel,surrounding))return false;
                             }
                             return true;
                         };
-                        Wait(()=>viewsMatch(false),"Installed viewer did not draw each negotiated screen. "+last);
+                        Wait(()=>viewsMatch(0),"Installed viewer did not draw each negotiated screen. "+last);
                         var peerWindows=Windows();
                         if(fast) {
                             Wait(()=>Enumerable.Range(0,negotiated).All(i=>captured.Has(13,i,1)),"Missing initial frame ACK");
@@ -188,7 +196,7 @@ internal static class InstalledViewerChecks
                             // Deliberately do not dispatch a window message while the patches arrive.
                             Thread.Sleep(180);
                             Check(captured.Count(13)==negotiated,"Viewer returned credit before its UI consumed the patch");
-                            Wait(()=>viewsMatch(true) && Enumerable.Range(0,negotiated).All(i=>captured.Has(13,i,2)),
+                            Wait(()=>viewsMatch(1) && Enumerable.Range(0,negotiated).All(i=>captured.Has(13,i,2)),
                                 "Installed viewer did not compose and acknowledge the patch on its matching base");
                         }
                         var primary=peerWindows.Single(f=>f.Bounds==screens[0].Bounds);
@@ -205,6 +213,8 @@ internal static class InstalledViewerChecks
                         Key(primary,true,Keys.Y); Key(primary,false,Keys.Y);
                         viewerType.GetMethod("Toggle",Instance).Invoke(viewer,null);
                         Wait(()=>peerWindows.All(f=>f.Visible) && (!fast || captured.Has(15)),"Restore same viewer windows and resume sender");
+                        if(fast) Wait(()=>viewsMatch(2) && Enumerable.Range(0,negotiated).All(i=>captured.Has(13,i,3)),
+                            "Viewer did not replace the old canvas with the current image after resume");
                         Key(primary,true,Keys.Z); Key(primary,false,Keys.Z);
                         Wait(()=>captured.Has(9,0,(int)Keys.Z) && captured.Has(10,0,(int)Keys.Z),"Viewer did not route keys after return");
                         Check(!captured.Has(9,0,(int)Keys.Y),"Hidden viewer forwarded a key");

@@ -163,6 +163,10 @@ internal static class InstalledInputChecks
             }
             catch (Exception ex) { lock (gate) failure = ex; }
         }
+        internal void AllowOne(int monitor)
+        {
+            lock(gate) Control(writer,13,monitor,sequences[monitor]);
+        }
         internal void AllowFrames()
         {
             lock (gate) {
@@ -235,6 +239,11 @@ internal static class InstalledInputChecks
         for (int i=0;i<forms.Length;i++)
             if (capture.Count(i,false)!=1 || capture.Count(i,true)!=1 || capture.Saw(i,4))
                 throw new IOException("Host exceeded one unacknowledged frame per display.");
+        if(forms.Length==2){
+            capture.AllowOne(1);
+            Until(()=>capture.Saw(1,4),"Slow primary viewer prevented the second display from updating.");
+            if(capture.Count(0,false)!=1)throw new IOException("Returning secondary credit released the primary display.");
+        }
         capture.AllowFrames();
         Until(()=>Enumerable.Range(0,forms.Length).All(i=>capture.Saw(i,4)), "No fresh data after returning credit.");
         for(int i=0;i<forms.Length;i++)
@@ -250,7 +259,28 @@ internal static class InstalledInputChecks
         Control(writer,15,0,0);
         Until(()=>Enumerable.Range(0,forms.Length).All(i=>capture.Saw(i,8) && capture.Count(i,true)>full[i]),
             "Resume did not refresh the base on every monitor.");
-        Console.WriteLine("FLOW PASS: per-display credit, JPEG patches, pause and full refresh after resume");
+        // Drive the test control faster than capture. A 16 ms period permits at most
+        // 63 packets/second plus an update crossing either measurement boundary.
+        for(int i=0;i<forms.Length;i++)counts[i]=capture.Count(i,false);
+        var burst=Stopwatch.StartNew();
+        long nextChange=0;
+        int change=0;
+        do {
+            if(burst.ElapsedMilliseconds>=nextChange){
+                int shade=(change*73)%256;
+                var color=Color.FromArgb(shade,shade,shade);
+                foreach(var form in forms){form.Indicator.BackColor=color;form.Indicator.Refresh();}
+                change++;
+                nextChange=burst.ElapsedMilliseconds+3;
+            }
+            Application.DoEvents(); Thread.Yield();
+        }while(burst.ElapsedMilliseconds<800);
+        for(int i=0;i<forms.Length;i++){
+            int updates=capture.Count(i,false)-counts[i];
+            if(updates<2 || updates>burst.ElapsedMilliseconds/16+2)
+                throw new IOException("Out-of-range live display update count: "+updates+" in "+burst.ElapsedMilliseconds+" ms.");
+        }
+        Console.WriteLine("FLOW PASS: independent per-display credit, JPEG patches, pause, full refresh and bounded active capture rate");
     }
     private static int TemporaryPort()
     {
