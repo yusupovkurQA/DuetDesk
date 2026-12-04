@@ -94,21 +94,23 @@ function Invoke-DisplayCommand([string]$mode) {
     } finally { $proc.Dispose() }
 }
 
-function Test-InstalledInput {
+function Test-InstalledInput([int]$expectedScreens) {
     if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
         Write-Host 'INPUT SKIP: real input checks run only on a disposable GitHub-hosted desktop.'
         return
     }
-    $src = Join-Path $PSScriptRoot 'InstalledInputChecks.cs'
     $manifest = Join-Path $PSScriptRoot 'app.manifest'
     if (!(Test-Path -LiteralPath $manifest)) { $manifest = Join-Path (Split-Path -Parent $PSScriptRoot) 'src\app.manifest' }
     $bin = Join-Path $logs 'InstalledInputChecks.exe'
     $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-    & $csc /nologo /target:exe /platform:x64 /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll "/win32manifest:$manifest" "/out:$bin" $src
-    if ($LASTEXITCODE) {throw 'Could not compile installed input checks.'}
-    $out = Join-Path $logs 'input.txt'
-    $err = Join-Path $logs 'input-errors.txt'
-    $child = Start-Process -FilePath $bin -ArgumentList ('"' + $exe + '"') -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
+    if (!(Test-Path -LiteralPath $bin)) {
+        $sources = @('InstalledInputChecks.cs','InstalledViewerChecks.cs') | ForEach-Object {Join-Path $PSScriptRoot $_}
+        & $csc /nologo /target:exe /platform:x64 /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll "/win32manifest:$manifest" "/out:$bin" $sources
+        if ($LASTEXITCODE) {throw 'Could not compile installed input checks.'}
+    }
+    $out = Join-Path $logs "input-$expectedScreens.txt"
+    $err = Join-Path $logs "input-$expectedScreens-errors.txt"
+    $child = Start-Process -FilePath $bin -ArgumentList ('"' + $exe + '" ' + $expectedScreens) -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
     try {
         if (!$child.WaitForExit(70000)) { $child.Kill(); throw 'Input check timed out.' }
         Get-Content -LiteralPath $out,$err | Out-Host
@@ -116,14 +118,22 @@ function Test-InstalledInput {
         Write-Host 'INPUT PASS: installed application sends real input to the test windows on the disposable desktop.'
     } finally { $child.Dispose() }
 }
+function Get-AmyuniAdapters {
+    $idFilter = "SELECT PNPDeviceID, HardwareID FROM Win32_PnPEntity WHERE Present=True AND ClassGuid='{4d36e968-e325-11ce-bfc1-08002be10318}'"
+    Get-CimInstance -Query $idFilter | Where-Object { $_.HardwareID -contains 'usbmmidd' }
+}
+function Assert-SingleWithoutDriver {
+    if (@(Measure-Desktops).Count -ne 1 -or @(Get-AmyuniAdapters).Count -ne 0 -or (Test-Path -LiteralPath $driverCache)) {
+        throw 'Expected one active OS screen without the optional Amyuni device or driver download.'
+    }
+}
 function Test-VirtualDisplay {
     $before = @(Measure-Desktops)
     $sid = (Get-Process -Id $PID).SessionId
-    $cache = Join-Path $env:ProgramFiles 'DuetDesk-Drivers\Amyuni-v2'
-    $idFilter = "SELECT PNPDeviceID, HardwareID FROM Win32_PnPEntity WHERE Present=True AND ClassGuid='{4d36e968-e325-11ce-bfc1-08002be10318}'"
-    $existing = @(Get-CimInstance -Query $idFilter | Where-Object { $_.HardwareID -contains 'usbmmidd' })
+    $existing = @(Get-AmyuniAdapters)
     if ($before.Count -ne 1 -or $sid -eq 0 -or $env:SESSIONNAME -like 'RDP-*' -or
-        $existing.Count -gt 0 -or (Test-Path -LiteralPath $cache)) {
+        $existing.Count -gt 0 -or (Test-Path -LiteralPath $driverCache)) {
+        if ($hosted -and $version -ge [version]'1.1') { throw 'CI does not provide the required clean, single-screen console.' }
         Write-Host "DISPLAY SKIP: needs a fresh single-screen console; session=$sid, name=$env:SESSIONNAME, desktops=$($before -join ';'), existing adapters=$($existing.Count)"
         return
     }
@@ -133,16 +143,16 @@ function Test-VirtualDisplay {
         if ($after.Count -ne 2) { throw "Expected 2 separate desktops, got $($after -join ';')" }
         Invoke-DisplayCommand '--prepare-display'
         if (@(Measure-Desktops).Count -ne 2) { throw 'Repeated prepare changed the number of displays.' }
-        try { Test-InstalledInput } catch { $script:inputFailure = $_.Exception.Message; throw }
+        try { Test-InstalledInput 2 } catch { $script:inputFailure = $_.Exception.Message; throw }
     } finally {
-        if (Test-Path -LiteralPath (Join-Path $cache 'owned-device.txt')) {
+        if (Test-Path -LiteralPath (Join-Path $driverCache 'owned-device.txt')) {
             Invoke-DisplayCommand '--remove-display'
         }
     }
     $deadline = [DateTime]::UtcNow.AddSeconds(12)
     do {
         $end = @(Measure-Desktops)
-        $devices = @(Get-CimInstance -Query $idFilter | Where-Object { $_.HardwareID -contains 'usbmmidd' })
+        $devices = @(Get-AmyuniAdapters)
         if ($end.Count -eq 1 -and $devices.Count -eq 0) { break }
         Start-Sleep -Milliseconds 250
     } while ([DateTime]::UtcNow -lt $deadline)
@@ -154,6 +164,8 @@ $installed = $false
 $ui = $null
 $displayFailure = $null
 $script:inputFailure = $null
+$driverCache = Join-Path $env:ProgramFiles 'DuetDesk-Drivers\Amyuni-v2'
+$hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
 try {
     Invoke-Package '/i' 'install.log'
     $installed = $true
@@ -171,6 +183,12 @@ try {
     if ($ui.HasExited) { throw "Application exited early: $($ui.ExitCode)" }
     $listeners = @(Get-NetTCPConnection -State Listen -OwningProcess $ui.Id -ErrorAction SilentlyContinue)
     if ($listeners.Count) { throw "Application opened a listener before hosting was requested: $($listeners.LocalPort)" }
+    if ($version -ge [version]'1.1' -and $hosted) {
+        Assert-SingleWithoutDriver
+        Test-InstalledInput 1
+        Assert-SingleWithoutDriver
+        Write-Host 'SINGLE PASS: GUI host, viewer, JPEG capture, mouse and keyboard on the sole OS screen without an optional driver.'
+    }
     if ($TryVirtualDisplay) {
         try { Test-VirtualDisplay }
         catch {
@@ -198,6 +216,6 @@ try {
 Write-Host 'BASIC PASS: machine-wide install, shortcut, version, private local-subnet firewall rule, idle GUI, uninstall and cleanup.'
 if ($script:inputFailure) { throw $script:inputFailure }
 if ($displayFailure) {
-    if ((Get-CimInstance Win32_OperatingSystem).ProductType -eq 1) { throw "Virtual display test failed on client Windows: $displayFailure" }
+    if (($hosted -and $version -ge [version]'1.1') -or (Get-CimInstance Win32_OperatingSystem).ProductType -eq 1) { throw "Virtual display test failed: $displayFailure" }
     Write-Host 'DISPLAY RESULT: unavailable on this Windows Server runner; check separately on Windows 11.'
 }

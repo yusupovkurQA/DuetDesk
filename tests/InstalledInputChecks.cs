@@ -32,7 +32,7 @@ internal static class InstalledInputChecks
         internal Rectangle Display { get; private set; }
         internal Point Sample;
         internal bool Clicked, Dragging;
-        internal Point DragEnded = Point.Empty;
+        internal Point DragEnded { get; private set; }
 
         internal Surface(int index, Rectangle display)
         {
@@ -85,7 +85,8 @@ internal static class InstalledInputChecks
             reader = new BinaryReader(tls);
             samples = forms.Select(f => f.Sample).ToArray();
             displays = forms.Select(f => f.Display).ToArray();
-            if (reader.ReadInt32() != 2) throw new Exception("Expected two remote displays.");
+            int count = reader.ReadInt32();
+            if (count != forms.Length) throw new Exception("Expected " + forms.Length + " offered display(s), got " + count);
             foreach (Rectangle r in displays)
                 if (reader.ReadInt32() != r.Width || reader.ReadInt32() != r.Height)
                     throw new Exception("Capture geometry differs from current display setup.");
@@ -98,7 +99,7 @@ internal static class InstalledInputChecks
                 {
                     if (reader.ReadByte() != 1) throw new IOException("Unexpected frame.");
                     int i = reader.ReadByte(), length = reader.ReadInt32();
-                    if (i > 1 || length <= 0 || length > 32000000) throw new IOException("Invalid frame.");
+                    if (i >= displays.Length || length <= 0 || length > 32000000) throw new IOException("Invalid frame.");
                     using (var buffer = new MemoryStream(reader.ReadBytes(length)))
                     using (var image = new Bitmap(buffer))
                     {
@@ -166,7 +167,7 @@ internal static class InstalledInputChecks
         try { return ((IPEndPoint)probe.LocalEndpoint).Port; }
         finally { probe.Stop(); }
     }
-    private static void RunInstalled(string path, Surface[] forms)
+    private static void RunInstalled(string path, Surface[] forms, int requested, bool legacy)
     {
         var assembly = Assembly.LoadFrom(path);
         var wire = assembly.GetType("DuetDesk.Wire", true);
@@ -188,8 +189,9 @@ internal static class InstalledInputChecks
             tcp.NoDelay = true;
             using (var tls = (SslStream)Call(wire, null, "ClientAuthenticate", tcp, "127.0.0.1", pin))
             {
-                Call(wire, null, "WriteText", tls, "DUET1");
+                Call(wire, null, "WriteText", tls, legacy ? "DUET1" : "DUET2");
                 Call(wire, null, "WriteText", tls, code);
+                if (!legacy) Call(wire, null, "WriteText", tls, requested.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 if ((string)Call(wire, null, "ReadText", tls, 32) != "OK") throw new Exception("Connection refused.");
                 var capture = new Capture(tls, forms);
                 var consumer = new Thread(capture.Read) { IsBackground = true };
@@ -197,7 +199,7 @@ internal static class InstalledInputChecks
                 try
                 {
                     var writer = new BinaryWriter(tls);
-                    Until(delegate { return capture.Saw(0, 1) && capture.Saw(1, 1); }, "Initial JPEG colors for both monitors.");
+                    Until(delegate { return Enumerable.Range(0, forms.Length).All(i => capture.Saw(i, 1)); }, "Initial JPEG colors for all negotiated monitors.");
                     for (int i = 0; i < forms.Length; i++)
                     {
                         var form = forms[i];
@@ -212,17 +214,20 @@ internal static class InstalledInputChecks
                         Until(delegate { return capture.Saw(i, 2); }, "Painted result returned via TLS for monitor " + i);
                         Console.WriteLine("INPUT PASS: click, keyboard text, updated JPEG on monitor " + i);
                     }
+                    int last = forms.Length-1;
                     var start = Surface.Center(forms[0].Drag);
-                    var end = Surface.Center(forms[1].Drag);
+                    // A standalone screen should support dragging inside the same window.
+                    var end = last == 0 ? new Point(start.X + 32, start.Y + 12) : Surface.Center(forms[last].Drag);
                     Packet(writer, 2, 0, start, forms[0], 0);
                     Until(delegate { return forms[0].Dragging; }, "Capture drag at first monitor.");
-                    Packet(writer, 1, 1, end, forms[1], 0);
+                    Packet(writer, 1, last, end, forms[last], 0);
                     Until(delegate { return Math.Abs(Cursor.Position.X - end.X) <= 2 && Math.Abs(Cursor.Position.Y - end.Y) <= 2; },
-                          "Move held pointer across the seam.");
-                    Packet(writer, 3, 1, end, forms[1], 0);
-                    Until(delegate { return !forms[0].Dragging && forms[1].Display.Contains(forms[0].DragEnded); },
+                          "Move held pointer to its destination.");
+                    Packet(writer, 3, last, end, forms[last], 0);
+                    Until(delegate { return !forms[0].Dragging && Math.Abs(forms[0].DragEnded.X - end.X) <= 2 &&
+                                            Math.Abs(forms[0].DragEnded.Y - end.Y) <= 2; },
                           "Deliver cross-monitor release to the captured test control.");
-                    Console.WriteLine("INPUT PASS: captured mouse drag crossed the real display boundary");
+                    Console.WriteLine(last == 0 ? "INPUT PASS: captured mouse drag within one screen" : "INPUT PASS: captured mouse drag crossed the real display boundary");
                 }
                 catch { Console.Error.WriteLine("Last monitor colors: " + capture.LastSamples()); throw; }
                 finally { tcp.Close(); consumer.Join(2000); }
@@ -242,21 +247,35 @@ internal static class InstalledInputChecks
         }
         try
         {
-            if (args.Length != 1 || !File.Exists(args[0])) throw new ArgumentException("Expected path to installed DuetDesk.exe.");
+            int physical;
+            if (args.Length != 2 || !File.Exists(args[0]) || !int.TryParse(args[1],out physical) || physical < 1 || physical > 2)
+                throw new ArgumentException("Expected path to installed DuetDesk.exe and expected OS screen count (1 or 2).");
+            string path=Path.GetFullPath(args[0]);
+            bool legacy=FileVersionInfo.GetVersionInfo(path).FileMajorPart == 1 && FileVersionInfo.GetVersionInfo(path).FileMinorPart == 0;
             using (var watchdog = new System.Threading.Timer(delegate { Console.Error.WriteLine("UI test deadline exceeded."); Environment.Exit(3); }, null, 55000, Timeout.Infinite))
             {
                 Screen[] screens = Screen.AllScreens.OrderByDescending(s => s.Primary).ThenBy(s => s.Bounds.Left).ThenBy(s => s.Bounds.Top).ToArray();
-                if (screens.Length != 2 || screens[0].Bounds.IntersectsWith(screens[1].Bounds))
-                    throw new Exception("Expected two independent displays in Extend mode.");
-                using (var first = new Surface(0, screens[0].Bounds))
-                using (var second = new Surface(1, screens[1].Bounds))
+                if (screens.Length != physical || (physical == 2 && screens[0].Bounds.IntersectsWith(screens[1].Bounds)))
+                    throw new Exception("OS display topology does not match expected independent display count " + physical);
+                if (!legacy)
                 {
-                    first.InitializeWindow();
-                    second.InitializeWindow();
-                    first.Activate();
-                    SetForegroundWindow(first.Handle);
-                    Until(delegate { return Ours(GetForegroundWindow()); }, "Own test form never acquired foreground.");
-                    RunInstalled(Path.GetFullPath(args[0]), new[] { first, second });
+                    if (physical == 1) InstalledViewerChecks.CheckSingleHostButton(path);
+                    InstalledViewerChecks.CheckSessions(path, screens);
+                }
+                foreach (int requested in legacy ? new[]{2} : new[]{1,2}) {
+                    if (legacy && physical != 2) throw new Exception("Legacy input test expects two monitors.");
+                    int count=Math.Min(requested,physical);
+                    using (var first = new Surface(0,screens[0].Bounds))
+                    using (var second = count == 2 ? new Surface(1,screens[1].Bounds) : null)
+                    {
+                        var offered = second == null ? new[]{first} : new[]{first,second};
+                        foreach (var form in offered) form.InitializeWindow();
+                        first.Activate();
+                        SetForegroundWindow(first.Handle);
+                        Until(delegate { return Ours(GetForegroundWindow()); }, "Own test form never acquired foreground.");
+                        RunInstalled(path,offered,requested,legacy);
+                        Console.WriteLine("HOST MODE PASS: OS="+physical+" requested="+requested+" negotiated="+count+" JPEG, click, typing and drag");
+                    }
                 }
             }
             return 0;

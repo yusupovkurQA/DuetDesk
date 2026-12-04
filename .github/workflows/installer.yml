@@ -5,7 +5,7 @@ on:
       tag:
         description: Release to check
         required: true
-        default: v1.0.0
+        default: v1.1.0
 permissions:
   contents: read
 jobs:
@@ -30,3 +30,15 @@ jobs:
       - name: Install, start and uninstall on a disposable Windows VM
         shell: pwsh
         run: ./tests/InstallSmoke.ps1 -Msi "$env:RUNNER_TEMP/DuetDesk-Setup-x64.msi" -TryVirtualDisplay
+      - name: Upgrade an installed copy of version 1.0
+        if: inputs.tag == 'v1.1.0'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $old = Join-Path $env:RUNNER_TEMP 'DuetDesk-1.0'
+          gh release download v1.0.0 --repo $env:GITHUB_REPOSITORY --dir $old --pattern 'DuetDesk-Setup-x64.msi'
+          if ($LASTEXITCODE) {throw 'Could not download the previous installer.'}
+          $previous = Join-Path $old 'DuetDesk-Setup-x64.msi'
+          if ((Get-FileHash $previous).Hash -ne '280CDB3CC9331A4EF54D9220607C766AC66F433DF3358495EBE5DEA6BCEDB5CD') {throw 'Previous installer checksum mismatch.'}
+          ./tests/Test-Upgrade.ps1 -PreviousMsi $previous -NewMsi "$env:RUNNER_TEMP/DuetDesk-Setup-x64.msi"
