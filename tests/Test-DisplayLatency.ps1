@@ -26,6 +26,7 @@ if ($MiddleMsi) {
 if ($Workload) {
     $env:DUET_QA_SCENES = $Workload
     $env:DUET_QA_HIGH_RESOLUTION = '1'
+    $env:DUET_QA_SCREENSHOTS = Join-Path $env:RUNNER_TEMP 'DuetDesk-presented-static'
     $vsLocator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     $devBat = & $vsLocator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvars64.bat' | Select-Object -First 1
     if (!$devBat) { throw 'MSVC not available for the independent observer.' }

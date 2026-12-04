@@ -594,18 +594,26 @@ internal static class DisplayLatency
                 return (double)error/(3*sample.Width*sample.Height);
             }
         }
-        internal string NativeRgbError(Rectangle primary)
+        internal string NativeRgbError(Rectangle primary,Version version,string pass,Scene scene)
         {
             if(primary.Size!=dest.Size) return "NA"; // no interpolation on unequal viewports
-            byte[] baseline=NativeRgb(primary),output=NativeRgb(dest);
+            string prefix=null;
+            string folder=Environment.GetEnvironmentVariable("DUET_QA_SCREENSHOTS");
+            if(folder!=null && (pass=="ABCDEF-C" || pass=="ABCDEF-E" || pass=="ABCDEF-F")) {
+                Directory.CreateDirectory(folder);
+                prefix=Path.Combine(folder,version+"-"+pass+"-"+scene);
+            }
+            byte[] baseline=NativeRgb(primary,prefix==null ? null : prefix+"-source.png");
+            byte[] output=NativeRgb(dest,prefix==null ? null : prefix+"-viewer.png");
             long error=0;
             for(int i=0;i<baseline.Length;i++) error+=Math.Abs((int)baseline[i]-output[i]);
             return (error/(double)baseline.Length).ToString("F4",CultureInfo.InvariantCulture);
         }
-        static byte[] NativeRgb(Rectangle area)
+        static byte[] NativeRgb(Rectangle area,string png)
         {
             using(var bitmap=new Bitmap(area.Width,area.Height,PixelFormat.Format24bppRgb)) {
                 using(var g=Graphics.FromImage(bitmap)) g.CopyFromScreen(area.Location,Point.Empty,area.Size);
+                if(png!=null) bitmap.Save(png,ImageFormat.Png);
                 var bits=bitmap.LockBits(new Rectangle(Point.Empty,area.Size),ImageLockMode.ReadOnly,bitmap.PixelFormat);
                 try {
                     byte[] pixels=new byte[area.Width*area.Height*3];
@@ -860,7 +868,7 @@ internal static class DisplayLatency
             scenarioBytes,mismatch,ages.Count==0 ? "NA" : P(ages,.95).ToString("F1"),
             scene==Scene.Scroll ? 2*((bounds.Height+DocumentRow-1-DocumentRow/2)/DocumentRow) : 0,Ms(lastSample-origin),error.ToString("F2"),
             keyPaint.Count,PercentileOrNA(keyPaint,.5),PercentileOrNA(keyPaint,.95),PercentileOrNA(localPaint,.5),
-            PercentileOrNA(remotePaint,.5),PercentileOrNA(readback,.5),observer.Method,PercentileOrNA(intervals,.95),observer.Skipped-oldSkipped,settledError.ToString("F3"),observer.NativeRgbError(bounds));
+            PercentileOrNA(remotePaint,.5),PercentileOrNA(readback,.5),observer.Method,PercentileOrNA(intervals,.95),observer.Skipped-oldSkipped,settledError.ToString("F3"),observer.NativeRgbError(bounds,version,pass,scene));
         if(scene==Scene.Typing) Console.WriteLine("TYPING LATENCY version={0} pass={1} link_mbit=30 samples={2} key_to_pixels_p50_ms={3:F1} key_to_pixels_p95_ms={4:F1}",version,pass,count,P(lat,.5),P(lat,.95));
     }
 

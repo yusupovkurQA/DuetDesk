@@ -112,3 +112,4 @@ jobs:
           path: |
             ${{ runner.temp }}/DuetDesk-pixel-samples.csv
             ${{ runner.temp }}/DuetDesk-display-latency.csv
+            ${{ runner.temp }}/DuetDesk-presented-static
