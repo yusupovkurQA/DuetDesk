@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include <windows.h>
+#include <roapi.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <windows.graphics.capture.interop.h>
@@ -16,7 +17,16 @@ using namespace winrt::Windows::Graphics::Capture;
 using namespace winrt::Windows::Graphics::DirectX;
 using namespace winrt::Windows::Graphics::DirectX::Direct3D11;
 namespace {
+struct Apartment {
+    bool initialized=false;
+    void open() {
+        HRESULT hr=RoInitialize(RO_INIT_MULTITHREADED);
+        if(hr!=RPC_E_CHANGED_MODE) { check_hresult(hr); initialized=true; }
+    }
+    ~Apartment() { if(initialized) RoUninitialize(); }
+};
 struct Observer {
+    Apartment apartment;
     com_ptr<ID3D11Device> device;
     com_ptr<ID3D11DeviceContext> context;
     com_ptr<ID3D11Texture2D> staging;
@@ -55,6 +65,7 @@ struct Observer {
         }
     }
     void openWgc(HMONITOR monitor) {
+        apartment.open();
         if(!GraphicsCaptureSession::IsSupported()) throw_hresult(E_NOTIMPL);
         try { createDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE); }
         catch(hresult_error const&) { device=nullptr; context=nullptr; staging=nullptr; createDevice(nullptr,D3D_DRIVER_TYPE_WARP); }
@@ -67,6 +78,7 @@ struct Observer {
             DirectXPixelFormat::B8G8R8A8UIntNormalized,3,item.Size());
         session=pool.CreateCaptureSession(item);
         session.IsCursorCaptureEnabled(false);
+        if(auto v5=session.try_as<IGraphicsCaptureSession5>()) v5.MinUpdateInterval(std::chrono::milliseconds(0));
         session.StartCapture();
     }
     void readRows(ID3D11Texture2D* image,unsigned char* dest) {
@@ -119,5 +131,13 @@ extern "C" __declspec(dllexport) HRESULT WINAPI OpenObserver(int method,int moni
 }
 extern "C" __declspec(dllexport) int WINAPI ReadObserver(Observer* obj,unsigned char* dest,LONGLONG* ticks,int* missed) noexcept {
     try {return obj->read(dest,ticks,missed);} catch(...) {return to_hresult();}
+}
+extern "C" __declspec(dllexport) HRESULT WINAPI WgcOptions(Observer* obj,LONGLONG* interval,int* cursor) noexcept {
+    try {
+        *cursor=obj->session.IsCursorCaptureEnabled() ? 1 : 0;
+        auto v5=obj->session.try_as<IGraphicsCaptureSession5>();
+        *interval=v5 ? v5.MinUpdateInterval().count() : -1;
+        return S_OK;
+    } catch(...) {return to_hresult();}
 }
 extern "C" __declspec(dllexport) void WINAPI CloseObserver(Observer* obj) noexcept { delete obj; }

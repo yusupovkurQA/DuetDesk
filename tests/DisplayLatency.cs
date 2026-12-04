@@ -27,6 +27,8 @@ internal static class DisplayLatency
     const BindingFlags Static = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
     const int Changes = 100, MaxChanges = 200, Calibration = 244, DocumentRow = 28;
     enum Scene { Typing, Editing, Scroll, Stress, Click, Redraw }
+    static int diagnosticEpoch;
+    static Color EpochColor { get {return Color.FromArgb(32+(diagnosticEpoch%4)*58,32+((diagnosticEpoch/4)%4)*58,209);} }
     static bool IsKey(Scene scene) { return scene==Scene.Typing || scene==Scene.Editing; }
     static long Now { get { return Stopwatch.GetTimestamp(); } }
     static double Ms(long ticks) { return ticks * 1000.0 / Stopwatch.Frequency; }
@@ -461,6 +463,8 @@ internal static class DisplayLatency
                 }
             }
             DrawMarker(e.Graphics,r);
+            if(diagnosticEpoch!=0)
+                using(var brush=new SolidBrush(EpochColor)) e.Graphics.FillRectangle(brush,r.Right+3,r.Top,14,r.Height);
             if(scene==Scene.Editing) DrawMarker(e.Graphics,Footer(ClientSize));
         }
         void DrawMarker(Graphics target,Rectangle r)
@@ -485,6 +489,7 @@ internal static class DisplayLatency
         readonly Graphics graphics;
         [DllImport("DisplayObserver.dll")] static extern int OpenObserver(int method,int monitorX,int monitorY,int left,int width,int center,int footer,out IntPtr handle);
         [DllImport("DisplayObserver.dll")] static extern int ReadObserver(IntPtr handle,[Out] byte[] rows,out long ticks,out int missed);
+        [DllImport("DisplayObserver.dll")] static extern int WgcOptions(IntPtr handle,out long interval,out int cursor);
         [DllImport("DisplayObserver.dll")] static extern void CloseObserver(IntPtr handle);
         IntPtr capture;
         byte[] rows;
@@ -510,7 +515,7 @@ internal static class DisplayLatency
         }
         int X(int sourceX) { return Coordinate(sourceX,source.Width,dest.Width); }
         int Y(int sourceY) { return Coordinate(sourceY,source.Height,dest.Height); }
-        internal Observer(Rectangle display, Size source,bool compositor=true)
+        internal Observer(Rectangle display, Size source,bool compositor=true,int forceMethod=0)
         {
             this.source=source;
             double scale=Math.Min((double)display.Width/source.Width,(double)display.Height/source.Height);
@@ -521,13 +526,21 @@ internal static class DisplayLatency
             if(compositor && Environment.GetEnvironmentVariable("DUET_QA_HIGH_RESOLUTION")=="1") {
                 int top=dest.Top-display.Top;
                 var footer=Footer(source);
-                for(int method=1;method<=2;method++) {
+                for(int method=forceMethod==0 ? 1 : forceMethod;method<=(forceMethod==0 ? 2 : forceMethod);method++) {
                     int hr=OpenObserver(method,display.Left,display.Top,dest.Left-display.Left,w,
                         top+Y(ProbeY(source.Height)),top+Y(footer.Top+footer.Height/2),out capture);
                     Console.WriteLine("OBSERVER method={0} HRESULT=0x{1:X8}",method,hr);
                     if(hr>=0) { Method=method==1 ? "DXGI" : "WGC"; rows=new byte[w*2*4]; break; }
                 }
-                if(capture==IntPtr.Zero) throw new IOException("Both compositor timestamp observers are unavailable on this VM.");
+                if(capture==IntPtr.Zero) {
+                    if(forceMethod!=0) throw new NotSupportedException("Required source observer unavailable: "+forceMethod);
+                    throw new IOException("Both compositor timestamp observers are unavailable on this VM.");
+                }
+                if(Method=="WGC") {
+                    long interval; int cursor;
+                    int hr=WgcOptions(capture,out interval,out cursor);
+                    Console.WriteLine("WGC OPTIONS status={0:X8} min_interval_100ns={1} capture_cursor={2}",hr,interval,cursor);
+                }
             }
         }
         void Sample(int y) { offset=-1; graphics.CopyFromScreen(dest.Left,dest.Top+Y(y),0,0,line.Size); }
@@ -559,6 +572,7 @@ internal static class DisplayLatency
             int result=ReadMarker(Marker(source));
             int row=scene==Scene.Redraw ? result : y/DocumentRow+(result==Calibration ? 0 : result);
             coherent=result>=0 && ((scene!=Scene.Scroll && scene!=Scene.Redraw) || (Cell(40,row,false) && Cell(source.Width-40,row,true)));
+            if(diagnosticEpoch!=0 && Pixel(Marker(source).Right+8).ToArgb()!=EpochColor.ToArgb()) coherent=false;
             return result;
         }
         internal int FooterFrame()
@@ -997,10 +1011,15 @@ internal static class DisplayLatency
         var bounds=Screen.PrimaryScreen.Bounds;
         using(var desktop=new SourceDesktop(bounds)) {
             foreach(int rate in new[]{30,60}) {
-                foreach(string path in new[]{"compositor","DXGI","GDI","GDI","DXGI","compositor"}) {
-                    using(var frame=path=="compositor" ? null : (IDisposable)Activator.CreateInstance(type,Instance,null,
+                foreach(string path in new[]{"compositor","DXGI","GDI","WGC","WGC","GDI","DXGI","compositor"}) {
+                    diagnosticEpoch++;
+                    bool compositor=path=="compositor" || path=="WGC";
+                    Observer selected;
+                    try { selected=new Observer(bounds,bounds.Size,compositor,compositor ? (path=="WGC" ? 2 : 1) : 0); }
+                    catch(NotSupportedException e) { Console.WriteLine("SOURCE CAPACITY unavailable={0} rate={1} reason={2}",path,rate,e.Message); continue; }
+                    using(var frame=compositor ? null : (IDisposable)Activator.CreateInstance(type,Instance,null,
                             new object[]{bounds,path=="DXGI",bounds.Size},null))
-                    using(var observer=new Observer(bounds,bounds.Size,frame==null)) {
+                    using(var observer=selected) {
                         if(frame!=null && (bool)type.GetProperty("HasGpuCapture",Instance).GetValue(frame,null)!=(path=="DXGI")) {
                             Console.WriteLine("SOURCE CAPACITY unavailable={0} rate={1}",path,rate); continue;
                         }
