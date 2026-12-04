@@ -154,9 +154,13 @@ internal static class DisplayLatency
                     case "Write":
                         var data=(byte[])call.GetArg(0);
                         var expected=load.pcm[channel];
-                        if(capture || data.Length!=expected.Length || data[0]!=expected[0] || data[data.Length-1]!=expected[data.Length-1])
-                            throw new IOException("Unexpected remote PCM block.");
-                        Interlocked.Increment(ref load.Received[channel]);
+                        int blocks=data.Length/expected.Length;
+                        if(capture || (blocks!=1 && blocks!=2) || data.Length%expected.Length!=0)
+                            throw new IOException("Unexpected remote PCM duration.");
+                        for(int block=0;block<blocks;block++)
+                            for(int i=0;i<expected.Length;i++)
+                                if(data[block*expected.Length+i]!=expected[i]) throw new IOException("Corrupted remote PCM block.");
+                        Interlocked.Add(ref load.Received[channel],blocks);
                         break;
                     case "Dispose":
                         if(pacing!=null) pacing.Dispose();
@@ -919,7 +923,7 @@ internal static class DisplayLatency
                                     double elapsed=Ms(Now-begun)/1000d;
                                     stereo=Volatile.Read(ref audio.Received[0])-stereo;
                                     mic=Volatile.Read(ref audio.Received[1])-mic;
-                                    Console.WriteLine("AUDIO LOAD mode={0} seconds={1:F2} stereo_packets={2} mic_packets={3}",scene,elapsed,stereo,mic);
+                                    Console.WriteLine("AUDIO LOAD mode={0} seconds={1:F2} stereo_10ms_blocks={2} mic_10ms_blocks={3}",scene,elapsed,stereo,mic);
                                     if(stereo<elapsed*70 || mic<elapsed*70) throw new IOException("Sustained duplex audio load fell below 70% of nominal.");
                                 }
                             }

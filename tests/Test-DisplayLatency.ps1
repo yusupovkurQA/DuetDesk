@@ -59,6 +59,8 @@ if ($Workload) {
     $env:DUET_QA_LOAD_EXE = if ($MiddleMsi) {$middleExe.FullName} else {$current.FullName}
     $orders = if ($MiddleMsi) { @('ABCDEF','DCFEBA','EFABCD') } else { @('ABCF','CFAB','FCBA') }
 }
+$csv = Join-Path $env:RUNNER_TEMP 'DuetDesk-display-latency.csv'
+$raw = Join-Path $env:RUNNER_TEMP 'DuetDesk-pixel-samples.csv'
 foreach ($order in $orders) {
     foreach ($slot in $order.ToCharArray()) {
         $app = if ($slot -in 'A','F') { $oldExe.FullName }
@@ -67,6 +69,7 @@ foreach ($order in $orders) {
         $arguments = @($app,$pass)
         if ($ClicksOnly) { $arguments += $(if ($slot -eq 'C') {'--duplex-click'} else {'--click'}) }
         elseif ($slot -in 'C','E','F') { $arguments += '--duplex' }
+        $before = $samples.Count
         & $test @arguments | ForEach-Object {
             if ($_ -match '^(PIXEL|CADENCE|AGE|PAINT|PAINTGAP) SAMPLE ') {
                 $metric = $matches[1]
@@ -80,7 +83,12 @@ foreach ($order in $orders) {
                 $cases += [pscustomobject]$fields
             }
         }
-        if ($LASTEXITCODE) { throw "Screen-to-screen latency benchmark failed in pass $order for $app." }
+        $exitCode = $LASTEXITCODE
+        $cases | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding utf8
+        if ($samples.Count -gt $before) {
+            $samples.GetRange($before, $samples.Count-$before) | Export-Csv -LiteralPath $raw -NoTypeInformation -Append -Encoding utf8
+        }
+        if ($exitCode) { throw "Screen-to-screen latency benchmark failed in pass $order for $app." }
     }
 }
 $nModes = if ($Workload -eq 'motion') {3} elseif ($Workload) {2} elseif ($ClicksOnly) {1} else {4}
@@ -92,11 +100,7 @@ foreach ($case in $cases) {
         throw "Missing window/screen samples for $($case.version) $($case.pass) $($case.mode)."
     }
 }
-$csv = Join-Path $env:RUNNER_TEMP 'DuetDesk-display-latency.csv'
-$cases | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding utf8
-Write-Host "Per-pass measurements in $csv"
-$raw = Join-Path $env:RUNNER_TEMP 'DuetDesk-pixel-samples.csv'
-$samples | Export-Csv -LiteralPath $raw -NoTypeInformation -Encoding utf8
+Write-Host "Per-pass measurements in $csv; raw samples in $raw"
 foreach ($group in ($samples | Group-Object Metric,Configuration,Mode)) {
     $sorted = @($group.Group.Ms | Sort-Object)
     $first = $group.Group[0]
