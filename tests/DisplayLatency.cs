@@ -954,6 +954,10 @@ internal static class DisplayLatency
                     Console.WriteLine("INTEGRITY FRAME pass={0} mode={1} serial={2} different_pixels={3} strong_pixels={4} wrong_grid_cells={5} rgb_sum={6}",
                         pass,mode,frame,different,strong,cells,rgb);
                 }
+                // A virtual output can supply a Present timestamp from the previous
+                // refresh for an already updated surface. Content-integrity runs use
+                // read completion for causality and never enter the latency comparison.
+                if(auditScroll) sampled=polled;
                 if(frame>=1 && frame<=count && Interlocked.Read(ref issued[frame])!=0) {
                     // Verify the distant status marker on the actual output, outside the
                     // central marker latency clock. The next key waits for both markers.
