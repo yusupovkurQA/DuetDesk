@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$CurrentExe,[switch]$Cable)
+param([Parameter(Mandatory=$true)][string]$CurrentExe,[switch]$Cable,[string]$Loopback)
 $ErrorActionPreference='Stop'
 $file=(Get-Item -LiteralPath $CurrentExe).FullName
 $compiler=Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -8,7 +8,8 @@ if (!(Test-Path -LiteralPath $manifest)) { $manifest=Join-Path (Split-Path -Pare
 try {
     & $compiler /nologo /target:exe /platform:x64 /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /main:AudioSessionChecks "/win32manifest:$manifest" "/out:$test" "$PSScriptRoot\AudioSessionChecks.cs" "$PSScriptRoot\AudioEndpointChecks.cs" "$PSScriptRoot\InstalledViewerChecks.cs"
     if($LASTEXITCODE){throw 'Audio session fixture failed to compile.'}
-    if ($Cable) { & $test $file cable } else { & $test $file }
+    if ($Loopback) { & $test $file loopback $Loopback }
+    elseif ($Cable) { & $test $file cable } else { & $test $file }
     if($LASTEXITCODE){throw 'Audio session fixture failed.'}
 } finally {
     if(Test-Path -LiteralPath $test){Remove-Item -LiteralPath $test}

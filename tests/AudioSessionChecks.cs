@@ -28,7 +28,7 @@ internal static class AudioSessionChecks
 
     sealed class Counter
     {
-        internal int Active, Opens, Blocks, Mismatch, DetectedTone, ListenHz;
+        internal int Active, Opens, Blocks, Mismatch, DetectedTone, ListenHz, RightHz;
         internal bool Fail;
         internal byte[] Samples;
     }
@@ -43,7 +43,9 @@ internal static class AudioSessionChecks
             else if(m.MethodName=="Read" && capture){Thread.Sleep(10);result=state.Samples;Interlocked.Increment(ref state.Blocks);}
             else if(m.MethodName=="Write" && !capture){
                 var bytes=(byte[])m.GetArg(0);
-                if(state.ListenHz!=0 && AudioEndpointChecks.Matches(bytes,1,0,state.ListenHz))Interlocked.Increment(ref state.DetectedTone);
+                int channels=state.RightHz==0?1:2;
+                if(state.ListenHz!=0 && AudioEndpointChecks.Matches(bytes,channels,0,state.ListenHz) &&
+                    (channels==1 || AudioEndpointChecks.Matches(bytes,2,1,state.RightHz)))Interlocked.Increment(ref state.DetectedTone);
                 if(!state.Samples.SequenceEqual(bytes))Interlocked.Increment(ref state.Mismatch);
                 Interlocked.Increment(ref state.Blocks);
             }else throw new Exception("Unexpected QA device method "+m.MethodName);
@@ -80,11 +82,13 @@ internal static class AudioSessionChecks
     }
     static int AvailablePort(){var p=new TcpListener(IPAddress.Loopback,0);p.Start();int port=((IPEndPoint)p.LocalEndpoint).Port;p.Stop();return port;}
     static bool WindowVisible(){return Application.OpenForms.Cast<Form>().Any(f=>f.GetType().Name=="MonitorWindow" && f.Visible);}
-    static void CableRoute(Assembly app,int route){
+    static void CableRoute(Assembly app,int route,string speakerPrefix=null){
         var wire=app.GetType("DuetDesk.Wire",true);var viewer=app.GetType("DuetDesk.ViewerSession",true);var host=app.GetType("DuetDesk.HostEngine",true);
         var endpoint=app.GetType("DuetDesk.IAudioEndpoint",true);
         var pc=new Hardware(endpoint,true);var laptop=new Hardware(endpoint,false);
         pc.RealSink=route==0;laptop.RealSink=route==1;pc.RealSource=route==2;
+        laptop.RealSource=route==3;
+        if(route==3){pc.Sink.ListenHz=700;pc.Sink.RightHz=1100;}
         laptop.Sink.ListenHz=route==2?900:0;
         int port=AvailablePort();
         using(var crt=(X509Certificate2)Call(wire,null,"NewAudioHostCertificate"))
@@ -93,10 +97,14 @@ internal static class AudioSessionChecks
                 new Func<Rectangle[]>(()=>new[]{new Rectangle(0,0,320,180)})},null)){
             laptop.Attach(h);pc.Attach(v);
             Call(host,h,"Start",IPAddress.Loopback,port,crt,"845731",new Func<string,bool>(ip=>ip=="127.0.0.1"));
-            Call(viewer,v,"SetAudioOptions",route==0,route!=0);
+            bool desktop=route==0||route==3;
+            Call(viewer,v,"SetAudioOptions",desktop,!desktop);
             Call(viewer,v,"Start","127.0.0.1",port,"845731",Call(wire,null,"Fingerprint",crt),1);
             Wait(WindowVisible,"No remote monitor on hosted cable route");
-            if(route==2){
+            if(route==3){
+                using(var source=new AudioEndpointChecks.Source(700,1100,speakerPrefix))
+                    Wait(()=>pc.Sink.DetectedTone>=12,"Laptop desktop loopback did not reach PC via TLS with expected L/R spectra");
+            }else if(route==2){
                 using(var source=new AudioEndpointChecks.Source(900,900))
                     Wait(()=>laptop.Sink.DetectedTone>=12,"PC WASAPI mic could not deliver known tone over TLS to host");
             }else{
@@ -105,7 +113,7 @@ internal static class AudioSessionChecks
                     Check(record.WaitTone(route==0?700:900,route==0?1100:900,5000),"Windows recording endpoint did not detect expected network tone, route "+route);
             }
             Call(viewer,v,"Stop");
-            Console.WriteLine("OS TLS AUDIO PASS: "+new[]{"stereo 700/1100 Hz reached PC default playback and independent L/R recorder","PC mono 900 Hz reached separate Windows recording API on laptop CABLE Output","generated Windows mic signal reached remote host via actual PC WASAPI capture"}[route]);
+            Console.WriteLine("OS TLS AUDIO PASS: "+new[]{"stereo 700/1100 Hz reached PC default playback and independent L/R recorder","PC mono 900 Hz reached separate Windows recording API on laptop CABLE Output","generated Windows mic signal reached remote host via actual PC WASAPI capture","independent speaker 700/1100 Hz captured by laptop WASAPI loopback and detected on peer via TLS"}[route]);
         }
     }
     static void Run(Assembly app,bool legacy){
@@ -154,6 +162,12 @@ internal static class AudioSessionChecks
                 Check(pc.Source.Active==0,"Enabling microphone while local started capture");
                 Call(viewer,v,"Toggle");
                 Wait(()=>WindowVisible() && laptop.Sink.Blocks>voice+5 && pc.Sink.Blocks>afterPause+5,"Resume did not deliver both new signals");
+                Call(viewer,v,"Toggle");
+                Wait(()=>pc.Sink.Active+pc.Source.Active+laptop.Source.Active+laptop.Sink.Active==0 && !WindowVisible(),"Both directions were not released on local switch");
+                voice=laptop.Sink.Blocks;sound=pc.Sink.Blocks;Pump(160);
+                Check(voice==laptop.Sink.Blocks && sound==pc.Sink.Blocks,"Audio continued after switching to PC");
+                Call(viewer,v,"Toggle");
+                Wait(()=>laptop.Sink.Blocks>voice+5 && pc.Sink.Blocks>sound+5,"Both streams did not restart");
                 Call(viewer,v,"SetAudioOptions",true,false);
                 Wait(()=>pc.Source.Active==0 && laptop.Sink.Active==0,"Microphone mute failed");
                 laptop.Sink.Fail=true;int opened=laptop.Sink.Opens;int micOpens=pc.Source.Opens;sound=pc.Sink.Blocks;
@@ -162,6 +176,18 @@ internal static class AudioSessionChecks
                 Check(pc.Source.Opens==micOpens && WindowVisible(),"PC recorded with no destination or lost desktop");
                 lock(messages)Check(messages.Any(s=>s.Contains("QA unavailable")),"No usable device error");
                 Check(pc.Sink.Mismatch+laptop.Sink.Mismatch==0,"PCM changed channels, order, or contents in transport");
+                laptop.Sink.Fail=false;
+                Call(viewer,v,"SetAudioOptions",false,false);
+                Wait(()=>pc.Sink.Active+laptop.Source.Active==0,"Audio did not close before retry");
+                voice=laptop.Sink.Blocks;
+                Call(viewer,v,"SetAudioOptions",true,true);
+                Wait(()=>laptop.Sink.Blocks>voice+6 && pc.Sink.Active>0,"Microphone did not recover after device became available");
+                // Simulate network loss on the main control socket only. Deliberately
+                // keep the companion socket intact to check session-bound teardown.
+                object primary=viewer.GetField("current",Methods).GetValue(v);
+                ((TcpClient)primary.GetType().GetField("Client",Methods).GetValue(primary)).Close();
+                Wait(()=>!WindowVisible() && pc.Source.Active+pc.Sink.Active+laptop.Source.Active+laptop.Sink.Active==0,
+                    "Audio companion outlived its approved control connection");
             }
             Call(viewer,v,"Stop");
             Wait(()=>!WindowVisible() && pc.Source.Active+pc.Sink.Active+laptop.Source.Active+laptop.Sink.Active==0,"Stopping did not release all audio devices");
@@ -170,10 +196,11 @@ internal static class AudioSessionChecks
     }
     public static int Main(string[] args){
         try{var app=Assembly.LoadFrom(Path.GetFullPath(args[0]));
-            if(args.Length>1 && args[1]=="cable"){
+            if(args.Length>1 && (args[1]=="cable" || args[1]=="loopback")){
                 Check(Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")=="github-hosted" && Environment.GetEnvironmentVariable("RUNNER_OS")=="Windows"
                     && Environment.GetEnvironmentVariable("GITHUB_ACTIONS")=="true","Real audio test restricted to disposable VM");
-                for(int i=0;i<3;i++){int route=i;InstalledViewerChecks.PrivateDesktop(()=>CableRoute(app,route));}
+                if(args[1]=="loopback"){InstalledViewerChecks.PrivateDesktop(()=>CableRoute(app,3,args[2]));}
+                else for(int i=0;i<3;i++){int route=i;InstalledViewerChecks.PrivateDesktop(()=>CableRoute(app,route));}
                 return 0;
             }
             InstalledViewerChecks.PrivateDesktop(()=>Run(app,false));

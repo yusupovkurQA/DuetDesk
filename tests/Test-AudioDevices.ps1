@@ -15,6 +15,10 @@ foreach($service in 'AudioEndpointBuilder','Audiosrv') {
     Set-Service $service -StartupType Manual
     Start-Service $service
 }
+if ($CurrentExe) {
+    & $test no-cable (Get-Item $CurrentExe).FullName
+    if ($LASTEXITCODE) {throw 'Missing cable was not handled correctly.'}
+}
 $zip=Join-Path $work 'VBCABLE_Driver_Pack46.zip'
 $uri='https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip'
 Invoke-WebRequest -UseBasicParsing $uri -OutFile $zip

@@ -49,7 +49,7 @@ internal static class AudioEndpointChecks
     [DllImport("winmm.dll")] static extern uint waveOutReset(IntPtr h);
     [DllImport("winmm.dll")] static extern uint waveInClose(IntPtr h);
     [DllImport("winmm.dll")] static extern uint waveOutClose(IntPtr h);
-    static int Cable(bool record,bool print=false)
+    static int Cable(bool record,bool print=false,string prefix=null)
     {
         uint count=record?waveInGetNumDevs():waveOutGetNumDevs();
         int found=-1;
@@ -59,7 +59,7 @@ internal static class AudioEndpointChecks
             uint rc=record?waveInGetDevCapsW((UIntPtr)i,out c,size-4):waveOutGetDevCapsW((UIntPtr)i,out c,size);
             if(rc!=0)continue;
             if(print)Console.WriteLine("OS endpoint {0} {1} {2}",record?"capture":"render",i,c.Name);
-            if(c.Name.StartsWith(record?"CABLE Output":"CABLE Input",StringComparison.OrdinalIgnoreCase))found=(int)i;
+            if(c.Name.StartsWith(prefix??(record?"CABLE Output":"CABLE Input"),StringComparison.OrdinalIgnoreCase))found=(int)i;
         }
         return found;
     }
@@ -136,8 +136,8 @@ internal static class AudioEndpointChecks
     internal sealed class Source : IDisposable
     {
         IntPtr handle;Block b;
-        public Source(int left,int right){
-            var f=WaveFormat();int dev=Cable(false);Check(dev>=0,"Named CABLE Input missing");
+        public Source(int left,int right,string playbackPrefix=null){
+            var f=WaveFormat();int dev=Cable(false,false,playbackPrefix);Check(dev>=0,"Named playback endpoint missing: "+(playbackPrefix??"CABLE Input"));
             Mm(waveOutOpen(out handle,(uint)dev,ref f,IntPtr.Zero,IntPtr.Zero,0),"waveOutOpen");
             try{
                 b=new Block(Tone(Rate*3,2,left,right));
@@ -168,6 +168,14 @@ internal static class AudioEndpointChecks
         try {
             Check(Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")=="github-hosted" && Environment.GetEnvironmentVariable("RUNNER_OS")=="Windows"
                 && Environment.GetEnvironmentVariable("GITHUB_ACTIONS")=="true","Real audio test restricted to disposable VM");
+            if(args[0]=="no-cable"){
+                var target=Assembly.LoadFrom(Path.GetFullPath(args[1])).GetType("DuetDesk.AudioDevice",true);
+                Check(!(bool)target.GetProperty("CableAvailable",Methods).GetValue(null,null),"Fresh VM already has a virtual mic");
+                try{using((IDisposable)Call(target,null,"Open",false,true)){}}
+                catch(TargetInvocationException ex){if(ex.InnerException is IOException && ex.InnerException.Message.Contains("CABLE")){
+                    Console.WriteLine("OS NO-CABLE PASS: missing mic destination reported; no fallback to another render device.");return 0;}throw;}
+                throw new IOException("Missing cable silently rerouted mic audio");
+            }
             var deadline=Stopwatch.StartNew(); while((Cable(true)<0 || Cable(false)<0) && deadline.ElapsedMilliseconds<20000)Thread.Sleep(200);
             Cable(true,true);Cable(false,true);
             using(var record=new Recording())using(var generator=new Source(700,1100))
