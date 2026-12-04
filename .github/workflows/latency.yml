@@ -22,13 +22,52 @@ on:
 permissions:
   contents: read
 jobs:
+  cache-display:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Restore the benchmark display dependency
+        uses: actions/cache@v4
+        with:
+          path: .qa-cache/usbmmidd_v2.zip
+          key: qa-amyuni-629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51
+          enableCrossOsArchive: true
+      - name: Verify the original vendor download before private CI caching
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .qa-cache
+          zip=.qa-cache/usbmmidd_v2.zip
+          hash=629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51
+          if [[ ! -f "$zip" ]]; then
+            curl -4 -fsSL --connect-timeout 8 --max-time 25 --retry 2 --retry-all-errors 'https://www.amyuni.com/downloads/usbmmidd_v2.zip' -o "$zip"
+          fi
+          echo "$hash  $zip" | sha256sum --check
   compare:
+    needs: cache-display
+    if: ${{ !cancelled() }}
     runs-on: windows-2025
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore verified original display driver from CI cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .qa-cache/usbmmidd_v2.zip
+          key: qa-amyuni-629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51
+          enableCrossOsArchive: true
+      - name: Preload the official ZIP into the disposable machine's driver cache
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath '.qa-cache/usbmmidd_v2.zip') {
+            $p = (Get-Item -LiteralPath '.qa-cache/usbmmidd_v2.zip').FullName
+            if ((Get-FileHash $p).Hash -ne '629B51E9944762BAE73948171C65D09A79595CF4C771A82EBC003FBBA5B24F51') { throw 'Unexpected display driver hash.' }
+            $dir = Join-Path $env:ProgramFiles 'DuetDesk-Drivers/Amyuni-v2'
+            [void][IO.Directory]::CreateDirectory($dir)
+            Copy-Item -LiteralPath $p -Destination (Join-Path $dir 'usbmmidd_v2.zip')
+          }
       - name: Compare verified 1.5 baseline, candidate and duplex candidate
         shell: pwsh
         env:
