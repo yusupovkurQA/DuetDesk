@@ -57,7 +57,7 @@ $samples = [Collections.Generic.List[object]]::new()
 $orders = if ($DuplexComparison) { @('ABC','BCA','CAB') } else { @('AB','BA') }
 if ($Workload) {
     $env:DUET_QA_LOAD_EXE = if ($MiddleMsi) {$middleExe.FullName} else {$current.FullName}
-    $orders = if ($MiddleMsi) { @('ABCDEF','DEFCAB','FBCDAE') } else { @('ABCF','CFAB','FCBA') }
+    $orders = if ($MiddleMsi) { @('ABCDEF','DCFEBA','EFABCD') } else { @('ABCF','CFAB','FCBA') }
 }
 foreach ($order in $orders) {
     foreach ($slot in $order.ToCharArray()) {

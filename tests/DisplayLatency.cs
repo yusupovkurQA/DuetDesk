@@ -513,6 +513,7 @@ internal static class DisplayLatency
                     Console.WriteLine("OBSERVER method={0} HRESULT=0x{1:X8}",method,hr);
                     if(hr>=0) { Method=method==1 ? "DXGI" : "WGC"; rows=new byte[w*2*4]; break; }
                 }
+                if(capture==IntPtr.Zero) throw new IOException("Both compositor timestamp observers are unavailable on this VM.");
             }
         }
         void Sample(int y) { offset=-1; graphics.CopyFromScreen(dest.Left,dest.Top+Y(y),0,0,line.Size); }
