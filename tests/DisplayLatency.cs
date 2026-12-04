@@ -20,6 +20,8 @@ internal static class DisplayLatency
     const BindingFlags Instance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
     const BindingFlags Static = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
     const int Frames = 100, StepMs = 33;
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
     static double Milliseconds(long ticks) { return ticks * 1000.0 / Stopwatch.Frequency; }
     static int Port(TcpListener server) { return ((IPEndPoint)server.LocalEndpoint).Port; }
 
@@ -71,6 +73,7 @@ internal static class DisplayLatency
         readonly Bitmap pattern;
         internal int Generation;
         internal bool Motion;
+        internal int KeysSeen;
         internal const int Cells = 10;
         internal Source(Rectangle location)
         {
@@ -79,6 +82,9 @@ internal static class DisplayLatency
             StartPosition = FormStartPosition.Manual;
             Bounds = location;
             DoubleBuffered = true;
+            KeyDown += delegate(object sender, KeyEventArgs e) {
+                if (e.KeyCode == Keys.X) { e.SuppressKeyPress = true; SetFrame(++KeysSeen); }
+            };
             pattern = new Bitmap(location.Width, location.Height + 64, PixelFormat.Format24bppRgb);
             // Repeatable detailed background; changing only the barcode exercises desktop editing.
             var data = pattern.LockBits(new Rectangle(Point.Empty, pattern.Size),ImageLockMode.WriteOnly,pattern.PixelFormat);
@@ -190,6 +196,43 @@ internal static class DisplayLatency
             version,motion?"scroll":"edit",source.Width,source.Height,Frames,latency.Count,Milliseconds(Stopwatch.GetTimestamp()-origin),
             quantile(latency,.5),quantile(latency,.95),quantile(ages,.95),latency.Last());
     }
+    static void MeasureTyping(Source source, Observer observer, Version version)
+    {
+        var view = Application.OpenForms.Cast<Form>().Single(f=>f.GetType().Name=="MonitorWindow");
+        source.Activate();
+        SetForegroundWindow(source.Handle);
+        source.Motion=false;
+        source.SetFrame(244);
+        var warmup=Stopwatch.StartNew();
+        while(true) {
+            Application.DoEvents();
+            if(observer.Frame()==244 && GetForegroundWindow()==source.Handle) break;
+            if(warmup.ElapsedMilliseconds>8000) throw new Exception("Could not focus and calibrate the typing fixture");
+            Thread.Sleep(2);
+        }
+        var delays = new List<double>();
+        for(int i=1;i<=24;i++) {
+            var between=Stopwatch.StartNew();
+            while(between.ElapsedMilliseconds<150) { Application.DoEvents(); Thread.Sleep(2); }
+            if(GetForegroundWindow()!=source.Handle || !source.ContainsFocus)
+                throw new Exception("Refusing to send the test key outside the benchmark source window.");
+            var down=Message.Create(view.Handle,0x100,(IntPtr)(int)Keys.X,(IntPtr)1);
+            var up=Message.Create(view.Handle,0x101,(IntPtr)(int)Keys.X,(IntPtr)1);
+            long issued=Stopwatch.GetTimestamp();
+            if(!view.PreProcessMessage(ref down) || !view.PreProcessMessage(ref up))
+                throw new Exception("Viewer did not route the test key.");
+            while(true) {
+                Application.DoEvents();
+                if(source.KeysSeen==i && observer.Frame()==i) break;
+                if(Milliseconds(Stopwatch.GetTimestamp()-issued)>4500) throw new Exception("Key did not return visible pixels.");
+                Thread.Sleep(2);
+            }
+            delays.Add(Milliseconds(Stopwatch.GetTimestamp()-issued));
+        }
+        delays.Sort();
+        Console.WriteLine("TYPING LATENCY version={0} link_mbit=30 source={1}x{2} samples={3} key_to_pixels_p50_ms={4:F1} key_to_pixels_p95_ms={5:F1}",
+            version,source.Width,source.Height,delays.Count,delays[(delays.Count-1)/2],delays[(int)Math.Ceiling(.95*delays.Count)-1]);
+    }
     [STAThread]
     static int Main(string[] args)
     {
@@ -220,6 +263,7 @@ internal static class DisplayLatency
                     .Invoke(viewer,new object[]{"127.0.0.1",relay.ClientPort,"394821",pin,1});
                 Measure(source,observer,a.GetName().Version,false);
                 Measure(source,observer,a.GetName().Version,true);
+                MeasureTyping(source,observer,a.GetName().Version);
             }
             return 0;
         } catch(Exception e) { Console.Error.WriteLine(e); return 1; }
