@@ -18,7 +18,28 @@ $manifest = Join-Path $PSScriptRoot 'app.manifest'
 if (!(Test-Path -LiteralPath $manifest)) { $manifest = Join-Path (Split-Path -Parent $PSScriptRoot) 'src\app.manifest' }
 & $compiler /nologo /target:exe /platform:x64 /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll "/win32manifest:$manifest" "/out:$test" "$PSScriptRoot\DisplayLatency.cs"
 if ($LASTEXITCODE) { throw 'Could not compile pixel observation benchmark.' }
-foreach ($app in @($oldExe.FullName,$CurrentExe)) {
-    & $test $app
-    if ($LASTEXITCODE) { throw 'Screen-to-screen latency benchmark failed.' }
+$current = Get-Item -LiteralPath $CurrentExe
+$previousVersion = [version]$oldExe.VersionInfo.FileVersion
+$currentVersion = [version]$current.VersionInfo.FileVersion
+if ($previousVersion -ge $currentVersion) { throw "Expected an older baseline, found $previousVersion and $currentVersion." }
+$cases = @()
+# Counterbalance first-run effects. Each slot starts a fresh process, with each release's
+# managed and optional native payload loaded from its own application directory.
+foreach ($order in @('AB','BA')) {
+    foreach ($slot in $order.ToCharArray()) {
+        $app = if ($slot -eq 'A') { $oldExe.FullName } else { $current.FullName }
+        & $test $app $order | ForEach-Object {
+            Write-Host $_
+            if ($_.StartsWith('DISPLAY LATENCY ')) {
+                $fields = [ordered]@{}
+                foreach ($match in [regex]::Matches($_, '(\w+)=([^ ]+)')) { $fields[$match.Groups[1].Value] = $match.Groups[2].Value }
+                $cases += [pscustomobject]$fields
+            }
+        }
+        if ($LASTEXITCODE) { throw "Screen-to-screen latency benchmark failed in pass $order for $app." }
+    }
 }
+if ($cases.Count -ne 12) { throw "Expected all 12 latency observations, found $($cases.Count)." }
+$csv = Join-Path $env:RUNNER_TEMP 'DuetDesk-display-latency.csv'
+$cases | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding utf8
+Write-Host "Per-pass measurements in $csv"

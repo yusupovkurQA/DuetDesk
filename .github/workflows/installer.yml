@@ -5,13 +5,13 @@ on:
       tag:
         description: Release to check
         required: true
-        default: v1.2.0
+        default: v1.3.0
 permissions:
   contents: read
 jobs:
   install:
     runs-on: windows-2025
-    timeout-minutes: 12
+    timeout-minutes: 16
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,6 +37,7 @@ jobs:
           $baseline = @{
             'v1.1.0' = @('1.0.0','280CDB3CC9331A4EF54D9220607C766AC66F433DF3358495EBE5DEA6BCEDB5CD')
             'v1.2.0' = @('1.1.0','A6F21F70E085CF0BFC3F76B8DDF82240AFAC06A056D06A149BB76CC804D9EF82')
+            'v1.3.0' = @('1.2.0','365B39551E6D75E33AB682380A95E4DFFDE62E6BFB29422A812E4255E7C00F2A')
           }[$env:RELEASE]
           $options = @{}
           if ($baseline) {
@@ -45,7 +46,7 @@ jobs:
             if ($LASTEXITCODE) { throw 'Could not download baseline.' }
             $previous = Join-Path $old 'DuetDesk-Setup-x64.msi'
             if ((Get-FileHash $previous).Hash -ne $baseline[1]) { throw 'Unexpected previous MSI.' }
-            if ($env:RELEASE -eq 'v1.2.0') { $options.PreviousMsi = $previous }
+            if ($env:RELEASE -in 'v1.2.0','v1.3.0') { $options.PreviousMsi = $previous }
           }
           ./tests/InstallSmoke.ps1 -Msi $current -TryVirtualDisplay @options
           if ($baseline) {
