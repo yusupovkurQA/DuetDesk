@@ -1,0 +1,123 @@
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <algorithm>
+#include <memory>
+#include <cstring>
+
+using namespace winrt;
+using namespace winrt::Windows::Graphics::Capture;
+using namespace winrt::Windows::Graphics::DirectX;
+using namespace winrt::Windows::Graphics::DirectX::Direct3D11;
+namespace {
+struct Observer {
+    com_ptr<ID3D11Device> device;
+    com_ptr<ID3D11DeviceContext> context;
+    com_ptr<ID3D11Texture2D> staging;
+    com_ptr<IDXGIOutputDuplication> duplication;
+    Direct3D11CaptureFramePool pool{nullptr};
+    GraphicsCaptureSession session{nullptr};
+    int left, width, row[2];
+    LARGE_INTEGER frequency{};
+    Observer(int x, int w, int center, int footer) : left(x), width(w), row{center,footer} {
+        QueryPerformanceFrequency(&frequency);
+    }
+    void createDevice(IDXGIAdapter* adapter,D3D_DRIVER_TYPE type) {
+        check_hresult(D3D11CreateDevice(adapter,type,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,
+            device.put(),nullptr,context.put()));
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width=width; desc.Height=2; desc.MipLevels=desc.ArraySize=1; desc.SampleDesc.Count=1;
+        desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM; desc.Usage=D3D11_USAGE_STAGING; desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        check_hresult(device->CreateTexture2D(&desc,nullptr,staging.put()));
+    }
+    void openDuplication(HMONITOR monitor) {
+        com_ptr<IDXGIFactory1> factory;
+        check_hresult(CreateDXGIFactory1(IID_PPV_ARGS(factory.put())));
+        for(UINT i=0;;i++) {
+            com_ptr<IDXGIAdapter1> adapter;
+            check_hresult(factory->EnumAdapters1(i,adapter.put()));
+            for(UINT j=0;;j++) {
+                com_ptr<IDXGIOutput> out;
+                if(FAILED(adapter->EnumOutputs(j,out.put()))) break;
+                DXGI_OUTPUT_DESC od{};
+                check_hresult(out->GetDesc(&od));
+                if(od.Monitor!=monitor) continue;
+                createDevice(adapter.get(),D3D_DRIVER_TYPE_UNKNOWN);
+                check_hresult(out.as<IDXGIOutput1>()->DuplicateOutput(device.get(),duplication.put()));
+                return;
+            }
+        }
+    }
+    void openWgc(HMONITOR monitor) {
+        if(!GraphicsCaptureSession::IsSupported()) throw_hresult(E_NOTIMPL);
+        try { createDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE); }
+        catch(hresult_error const&) { device=nullptr; context=nullptr; staging=nullptr; createDevice(nullptr,D3D_DRIVER_TYPE_WARP); }
+        com_ptr<::IInspectable> inspectable;
+        check_hresult(CreateDirect3D11DeviceFromDXGIDevice(device.as<IDXGIDevice>().get(),inspectable.put()));
+        GraphicsCaptureItem item{nullptr};
+        auto activation=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
+        check_hresult(activation->CreateForMonitor(monitor,guid_of<GraphicsCaptureItem>(),put_abi(item)));
+        pool=Direct3D11CaptureFramePool::CreateFreeThreaded(inspectable.as<IDirect3DDevice>(),
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,3,item.Size());
+        session=pool.CreateCaptureSession(item);
+        session.IsCursorCaptureEnabled(false);
+        session.StartCapture();
+    }
+    void readRows(ID3D11Texture2D* image,unsigned char* dest) {
+        for(int i=0;i<2;i++) {
+            UINT x=left,y=row[i];
+            D3D11_BOX box{x,y,0,x+static_cast<UINT>(width),y+1,1};
+            context->CopySubresourceRegion(staging.get(),0,0,i,0,image,0,&box);
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        check_hresult(context->Map(staging.get(),0,D3D11_MAP_READ,0,&mapped));
+        for(int i=0;i<2;i++) std::memcpy(dest+i*width*4,static_cast<BYTE*>(mapped.pData)+i*mapped.RowPitch,width*4);
+        context->Unmap(staging.get(),0);
+    }
+    int read(unsigned char* dest,LONGLONG* ticks,int* missed) {
+        if(duplication) {
+            DXGI_OUTDUPL_FRAME_INFO frame{}; com_ptr<IDXGIResource> resource;
+            HRESULT hr=duplication->AcquireNextFrame(0,&frame,resource.put());
+            if(hr==DXGI_ERROR_WAIT_TIMEOUT) return 0;
+            check_hresult(hr);
+            struct Release { IDXGIOutputDuplication* out; ~Release() { out->ReleaseFrame(); } } release{duplication.get()};
+            if(!frame.LastPresentTime.QuadPart) return 0;
+            *ticks=frame.LastPresentTime.QuadPart;
+            *missed=std::max(static_cast<int>(frame.AccumulatedFrames)-1,0);
+            readRows(resource.as<ID3D11Texture2D>().get(),dest);
+        } else {
+            auto frame=pool.TryGetNextFrame();
+            if(!frame) return 0;
+            *ticks=static_cast<LONGLONG>(static_cast<double>(frame.SystemRelativeTime().count())*frequency.QuadPart/10000000.);
+            *missed=0;
+            com_ptr<ID3D11Texture2D> texture;
+            check_hresult(frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>()
+                ->GetInterface(IID_PPV_ARGS(texture.put())));
+            readRows(texture.get(),dest);
+        }
+        return 1;
+    }
+    ~Observer() { if(session)session.Close(); if(pool)pool.Close(); }
+};
+}
+extern "C" __declspec(dllexport) HRESULT WINAPI OpenObserver(int method,int monitorX,int monitorY,int left,int width,
+        int center,int footer,void** handle) noexcept {
+    try {
+        HMONITOR mon=MonitorFromPoint({monitorX,monitorY},MONITOR_DEFAULTTONULL);
+        if(!mon || !handle) return E_INVALIDARG;
+        auto obj=std::make_unique<Observer>(left,width,center,footer);
+        if(method==1) obj->openDuplication(mon); else obj->openWgc(mon);
+        *handle=obj.release();
+        return S_OK;
+    } catch(...) {return to_hresult();}
+}
+extern "C" __declspec(dllexport) int WINAPI ReadObserver(Observer* obj,unsigned char* dest,LONGLONG* ticks,int* missed) noexcept {
+    try {return obj->read(dest,ticks,missed);} catch(...) {return to_hresult();}
+}
+extern "C" __declspec(dllexport) void WINAPI CloseObserver(Observer* obj) noexcept { delete obj; }

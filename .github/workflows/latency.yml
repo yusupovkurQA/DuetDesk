@@ -13,6 +13,12 @@ on:
         description: Measure press-release-to-button-response only
         type: boolean
         default: false
+      workload:
+        description: High resolution motion or keyboard and mouse regression
+        required: false
+        type: choice
+        options: [legacy, motion, input]
+        default: legacy
 permissions:
   contents: read
 jobs:
@@ -28,6 +34,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CLICKS: ${{ inputs.clicks }}
+          WORKLOAD: ${{ inputs.workload }}
           RELEASE: ${{ inputs.candidate }}
           EXPECTED: ${{ inputs.sha256 }}
         run: |
@@ -50,6 +57,10 @@ jobs:
           $app = (Get-ChildItem -LiteralPath $dir -Filter 'DuetDesk.exe' -Recurse | Select-Object -First 1).FullName
           if (!$app) { throw 'Missing candidate executable.' }
           $options = @{}
+          if ($env:WORKLOAD -in 'motion','input') { $options.Workload = $env:WORKLOAD }
+          if ($env:RELEASE -ne 'v1.6.0' -and $options.Workload) {
+            $options.MiddleMsi = Fetch 'v1.6.0' '49EA1A2A7728A7CE2447A791E8CB6F15A3FF786F8ED6E3F4C2903010494FF038'
+          }
           if ($env:CLICKS -eq 'true') { $options.ClicksOnly = $true }
           ./tests/Test-DisplayLatency.ps1 -PreviousMsi $old -CurrentExe $app -DuplexComparison -PrepareDisplays @options
       - name: Preserve per-event and per-run measurements

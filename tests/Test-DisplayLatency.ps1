@@ -3,7 +3,9 @@ param(
     [Parameter(Mandatory=$true)][string]$CurrentExe,
     [switch]$DuplexComparison,
     [switch]$ClicksOnly,
-    [switch]$PrepareDisplays
+    [switch]$PrepareDisplays,
+    [ValidateSet('motion','input')][string]$Workload,
+    [string]$MiddleMsi
 )
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
@@ -15,6 +17,25 @@ $install = Start-Process msiexec.exe -ArgumentList "/a `"$PreviousMsi`" /qn TARG
 if ($install.ExitCode) { throw "Previous MSI extraction failed with $($install.ExitCode)." }
 $oldExe = Get-ChildItem -LiteralPath $benchDir -Filter 'DuetDesk.exe' -Recurse | Select-Object -First 1
 if (-not $oldExe) { throw 'Previous application missing from the MSI.' }
+if ($MiddleMsi) {
+    $middleRoot = Join-Path $benchDir 'middle'
+    $extract = Start-Process msiexec.exe -ArgumentList "/a `"$MiddleMsi`" /qn TARGETDIR=`"$middleRoot`"" -WindowStyle Hidden -Wait -PassThru
+    if ($extract.ExitCode) { throw 'Middle release extraction failed.' }
+    $middleExe = Get-ChildItem -LiteralPath $middleRoot -Filter 'DuetDesk.exe' -Recurse | Select-Object -First 1
+}
+if ($Workload) {
+    $env:DUET_QA_SCENES = $Workload
+    $env:DUET_QA_HIGH_RESOLUTION = '1'
+    $vsLocator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $devBat = & $vsLocator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvars64.bat' | Select-Object -First 1
+    if (!$devBat) { throw 'MSVC not available for the independent observer.' }
+    Push-Location -LiteralPath $benchDir
+    try {
+        $build = '"'+$devBat+'" >nul && cl /nologo /std:c++17 /EHsc /O2 /LD "'+(Join-Path $PSScriptRoot 'DisplayObserver.cpp')+'" /link /OUT:DisplayObserver.dll windowsapp.lib d3d11.lib dxgi.lib user32.lib'
+        & cmd.exe /d /c $build
+        if ($LASTEXITCODE) { throw 'Could not compile independent GPU observer.' }
+    } finally { Pop-Location }
+}
 $compiler = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $test = Join-Path $benchDir 'DisplayLatency.exe'
 $manifest = Join-Path $PSScriptRoot 'app.manifest'
@@ -30,22 +51,25 @@ $previousVersion = [version]$oldExe.VersionInfo.FileVersion
 $currentVersion = [version]$current.VersionInfo.FileVersion
 if ($previousVersion -ge $currentVersion) { throw "Expected an older baseline, found $previousVersion and $currentVersion." }
 $cases = @()
-$samples = @()
+$samples = [Collections.Generic.List[object]]::new()
 # Counterbalance first-run effects. Each slot starts a fresh process, with each release's
 # managed and optional native payload loaded from its own application directory.
 $orders = if ($DuplexComparison) { @('ABC','BCA','CAB') } else { @('AB','BA') }
+if ($MiddleMsi) { $orders = @('ABCDE','CDEAB','EABCD') }
 foreach ($order in $orders) {
     foreach ($slot in $order.ToCharArray()) {
-        $app = if ($slot -eq 'A') { $oldExe.FullName } else { $current.FullName }
+        $app = if ($slot -eq 'A') { $oldExe.FullName }
+            elseif ($MiddleMsi -and $slot -in 'B','C') { $middleExe.FullName } else { $current.FullName }
         $pass = "$order-$slot"
         $arguments = @($app,$pass)
         if ($ClicksOnly) { $arguments += $(if ($slot -eq 'C') {'--duplex-click'} else {'--click'}) }
-        elseif ($slot -eq 'C') { $arguments += '--duplex' }
+        elseif ($slot -in 'C','E') { $arguments += '--duplex' }
         & $test @arguments | ForEach-Object {
-            if ($_.StartsWith('PIXEL SAMPLE ')) {
+            if ($_ -match '^(PIXEL|CADENCE|AGE) SAMPLE ') {
+                $metric = $matches[1]
                 if ($_ -notmatch 'version=(\S+) pass=(\S+) mode=(\S+) elapsed_ms=([0-9.]+)$') { throw 'Malformed pixel sample.' }
-                $samples += [pscustomobject]@{Version=$matches[1]; Pass=$matches[2]; Configuration=$slot; Mode=$matches[3];
-                    Ms=[double]::Parse($matches[4],[Globalization.CultureInfo]::InvariantCulture)}
+                $samples.Add([pscustomobject]@{Metric=$metric; Version=$matches[1]; Pass=$matches[2]; Configuration=$slot; Mode=$matches[3];
+                    Ms=[double]::Parse($matches[4],[Globalization.CultureInfo]::InvariantCulture)})
             } else { Write-Host $_ }
             if ($_.StartsWith('DISPLAY LATENCY ')) {
                 $fields = [ordered]@{}
@@ -56,8 +80,8 @@ foreach ($order in $orders) {
         if ($LASTEXITCODE) { throw "Screen-to-screen latency benchmark failed in pass $order for $app." }
     }
 }
-$nModes = if ($ClicksOnly) {1} else {4}
-$expected = $nModes * $(if ($DuplexComparison) {9} else {4})
+$nModes = if ($Workload) {2} elseif ($ClicksOnly) {1} else {4}
+$expected = $nModes * $(if ($MiddleMsi) {15} elseif ($DuplexComparison) {9} else {4})
 if ($cases.Count -ne $expected) { throw "Expected $expected latency observations, found $($cases.Count)." }
 foreach ($case in $cases) {
     if ($case.mode -in 'typing','editing','click' -and [version]$case.version -ge [version]'1.2' -and
@@ -70,12 +94,12 @@ $cases | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding utf8
 Write-Host "Per-pass measurements in $csv"
 $raw = Join-Path $env:RUNNER_TEMP 'DuetDesk-pixel-samples.csv'
 $samples | Export-Csv -LiteralPath $raw -NoTypeInformation -Encoding utf8
-foreach ($group in ($samples | Group-Object Configuration,Mode)) {
+foreach ($group in ($samples | Group-Object Metric,Configuration,Mode)) {
     $sorted = @($group.Group.Ms | Sort-Object)
     $first = $group.Group[0]
     $p50 = $sorted[[math]::Ceiling($sorted.Length*0.50)-1]
     $p95 = $sorted[[math]::Ceiling($sorted.Length*0.95)-1]
-    Write-Host "POOLED PIXELS configuration=$($first.Configuration) version=$($first.Version) mode=$($first.Mode) n=$($sorted.Length) p50_ms=$p50 p95_ms=$p95"
+    Write-Host "POOLED $($first.Metric) configuration=$($first.Configuration) version=$($first.Version) mode=$($first.Mode) n=$($sorted.Length) p50_ms=$p50 p95_ms=$p95"
 }
 if (!$DuplexComparison -and $previousVersion -ge [version]'1.3') {
     & $test $oldExe.FullName mixed_old_host $current.FullName
