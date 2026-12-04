@@ -243,9 +243,18 @@ internal static class AudioSessionChecks
                 pc.Sink.Removed=false;Call(viewer,v,"SetAudioOptions",false,true);Call(viewer,v,"SetAudioOptions",true,true);
                 sound=pc.Sink.Blocks;
                 Wait(()=>pc.Sink.Blocks>sound+6 && WindowVisible(),"Reconnected headset did not resume");
+                object primary=viewer.GetField("current",Methods).GetValue(v);
+                object companion=primary.GetType().GetField("audio",Methods).GetValue(primary);
+                var attachment=(TcpClient)companion.GetType().GetField("socket",Methods).GetValue(companion);
+                int beforeRetry=pc.Source.Opens;
+                attachment.Close();
+                Wait(()=>pc.Source.Opens>beforeRetry && pc.Sink.Active>0 && WindowVisible(),
+                    "Audio companion did not reconnect within the approved video session");
+                voice=laptop.Sink.Blocks;sound=pc.Sink.Blocks;
+                Wait(()=>pc.Sink.Blocks>sound+5 && laptop.Sink.Blocks>voice+5,"Restored audio connection did not deliver both directions");
+                Check(approvals==1,"Replacing the audio socket created a second video session");
                 // Simulate network loss on the main control socket only. Deliberately
                 // keep the companion socket intact to check session-bound teardown.
-                object primary=viewer.GetField("current",Methods).GetValue(v);
                 ((TcpClient)primary.GetType().GetField("Client",Methods).GetValue(primary)).Close();
                 Wait(()=>!WindowVisible() && pc.Source.Active+pc.Sink.Active+laptop.Source.Active+laptop.Sink.Active==0,
                     "Audio companion outlived its approved control connection");

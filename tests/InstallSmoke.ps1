@@ -84,12 +84,31 @@ namespace DuetSmoke {
 function Invoke-DisplayCommand([string]$mode) {
     $proc = Start-Process -FilePath $exe -ArgumentList $mode -WindowStyle Hidden -PassThru
     try {
-        if (!$proc.WaitForExit(60000)) {
+        # A first preparation can include bounded download retries plus two PnP operations.
+        # Report the helper's modal error as soon as it appears, without guessing its cause.
+        $timeout = if ($mode -eq '--prepare-display') { 300 } else { 110 }
+        $elapsed = [Diagnostics.Stopwatch]::StartNew()
+        while (!$proc.WaitForExit(500)) {
             $proc.Refresh()
             $dialog = $proc.MainWindowTitle
-            $proc.Kill()
-            [void]$proc.WaitForExit(5000)
-            throw "$mode exceeded 60 seconds; window title: $dialog"
+            if ($proc.MainWindowHandle -ne [IntPtr]::Zero -and $dialog -like 'DuetDesk*') {
+                try {
+                    Add-Type -AssemblyName UIAutomationClient
+                    $root=[System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+                    $children=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
+                    $dialog += ' ' + (($children | ForEach-Object {$_.Current.Name}) -join ' ')
+                } catch {
+                    $dialog += " (UI Automation: $($_.Exception.Message))"
+                } finally {
+                    if (!$proc.HasExited) { $proc.Kill(); [void]$proc.WaitForExit(5000) }
+                }
+                throw "$mode failed in the installed helper: $dialog"
+            }
+            if ($elapsed.Elapsed.TotalSeconds -ge $timeout) {
+                $proc.Kill()
+                [void]$proc.WaitForExit(5000)
+                throw "$mode exceeded $timeout seconds; window title: $dialog"
+            }
         }
         if ($proc.ExitCode -ne 0) { throw "$mode returned $($proc.ExitCode)" }
     } finally { $proc.Dispose() }
@@ -148,6 +167,7 @@ function Test-VirtualDisplay {
         if ($hosted -and $version -ge [version]'1.5') {
             & (Join-Path $PSScriptRoot 'Test-AdaptiveDisplay.ps1') -CurrentExe $exe -HostScreens 2
         }
+        if ($version -ge [version]'1.7') { & (Join-Path $PSScriptRoot 'Test-DisplayDetail.ps1') -CurrentExe $exe }
         if ($PreviousMsi) { & (Join-Path $PSScriptRoot 'Test-DisplayLatency.ps1') -PreviousMsi $PreviousMsi -CurrentExe $exe }
     } finally {
         if (Test-Path -LiteralPath (Join-Path $driverCache 'owned-device.txt')) {
