@@ -68,7 +68,7 @@ jobs:
             [void][IO.Directory]::CreateDirectory($dir)
             Copy-Item -LiteralPath $p -Destination (Join-Path $dir 'usbmmidd_v2.zip')
           }
-      - name: Compare verified 1.5 baseline, candidate and duplex candidate
+      - name: Measure verified release binaries on extended Windows displays
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

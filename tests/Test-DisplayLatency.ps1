@@ -78,7 +78,7 @@ foreach ($order in $orders) {
         elseif ($slot -in 'C','E','F') { $arguments += '--duplex' }
         $before = $samples.Count
         & $test @arguments | ForEach-Object {
-            if ($_ -match '^(PIXEL|CADENCE|AGE|PAINT|PAINTGAP|HANDLER|SOURCEPAINT|REMOTEVIEW|COMPOSITE) SAMPLE ') {
+            if ($_ -match '^(PIXEL|READPIXEL|CADENCE|AGE|PAINT|PAINTGAP|HANDLER|SOURCEPAINT|REMOTEVIEW|COMPOSITE) SAMPLE ') {
                 $metric = $matches[1]
                 if ($_ -notmatch 'version=(\S+) pass=(\S+) mode=(\S+) elapsed_ms=(-?[0-9.]+)$') { throw 'Malformed pixel sample.' }
                 $samples.Add([pscustomobject]@{Metric=$metric; Version=$matches[1]; Pass=$matches[2]; Configuration=$slot; Mode=$matches[3];

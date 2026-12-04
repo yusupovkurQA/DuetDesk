@@ -490,6 +490,7 @@ internal static class DisplayLatency
         [DllImport("DisplayObserver.dll")] static extern int OpenObserver(int method,int monitorX,int monitorY,int left,int width,int center,int footer,out IntPtr handle);
         [DllImport("DisplayObserver.dll")] static extern int ReadObserver(IntPtr handle,[Out] byte[] rows,out long ticks,out int missed);
         [DllImport("DisplayObserver.dll")] static extern int WgcOptions(IntPtr handle,out long interval,out int cursor);
+        [DllImport("DisplayObserver.dll")] internal static extern int DisplayRefresh(int x,int y,out int hz,out uint numerator,out uint denominator,out long qpcPeriod);
         [DllImport("DisplayObserver.dll")] static extern void CloseObserver(IntPtr handle);
         IntPtr capture;
         byte[] rows;
@@ -530,7 +531,7 @@ internal static class DisplayLatency
                     int hr=OpenObserver(method,display.Left,display.Top,dest.Left-display.Left,w,
                         top+Y(ProbeY(source.Height)),top+Y(footer.Top+footer.Height/2),out capture);
                     Console.WriteLine("OBSERVER method={0} HRESULT=0x{1:X8}",method,hr);
-                    if(hr>=0) { Method=method==1 ? "DXGI" : "WGC"; rows=new byte[w*2*4]; break; }
+                    if(hr>=0) { Method=(method==1 || method==4) ? "DXGI" : "WGC"; rows=new byte[w*2*4]; break; }
                 }
                 if(capture==IntPtr.Zero) {
                     if(forceMethod!=0) throw new NotSupportedException("Required source observer unavailable: "+forceMethod);
@@ -739,7 +740,7 @@ internal static class DisplayLatency
         bool keys=IsKey(scene) || scene==Scene.Click;
         int count=keys ? 32 : (rate==60 ? MaxChanges : Changes);
         long[] issued=new long[count+1], painted=new long[count+1], sampledAt=new long[count+1];
-        var lat=new List<double>(); var upstream=new List<double>(); var downstream=new List<double>();
+        var lat=new List<double>(); var firstRead=new List<double>(); var upstream=new List<double>(); var downstream=new List<double>();
         var ages=new List<double>(); var gaps=new List<double>(); var spacing=new List<double>();
         int seen=0, mismatch=0, stop=0;
         var sourceHandle=source.Handle;
@@ -816,6 +817,7 @@ internal static class DisplayLatency
                         long sent=Interlocked.Read(ref issued[frame]), arrived=Interlocked.Read(ref source.Received[frame]);
                         if(arrived<sent || arrived>sampled) throw new IOException("Unexpected source timestamp at frame "+frame);
                         lat.Add(Ms(sampled-sent)); upstream.Add(Ms(arrived-sent)); downstream.Add(Ms(sampled-arrived));
+                        firstRead.Add(Ms(polled-sent));
                         if(lastPresent!=0) intervals.Add(Ms(sampled-lastPresent));
                         lastPresent=sampled;
                         deliveries.Add(frame);
@@ -882,6 +884,8 @@ internal static class DisplayLatency
         }
         foreach(double sample in lat) Console.WriteLine("PIXEL SAMPLE version={0} pass={1} mode={2} elapsed_ms={3:F3}",
             version,pass,mode,sample);
+        foreach(double sample in firstRead) Console.WriteLine("READPIXEL SAMPLE version={0} pass={1} mode={2} elapsed_ms={3:F3}",
+            version,pass,mode,sample);
         bool directComposition=(bool)view.Invoke(new Func<bool>(delegate {
             var canvas=view.GetType().GetField("canvas",Instance).GetValue(view);
             var active=canvas.GetType().GetProperty("HasPresenter",Instance);
@@ -911,6 +915,9 @@ internal static class DisplayLatency
         var screens=Screen.AllScreens.OrderByDescending(s=>s.Primary).ToArray();
         if(screens.Length!=2 || screens[0].Bounds.IntersectsWith(screens[1].Bounds)) throw new Exception("Need two extended displays.");
         var primary=screens[0].Bounds; var secondary=screens[1].Bounds;
+        if(Environment.GetEnvironmentVariable("DUET_QA_HIGH_RESOLUTION")=="1") {
+            RefreshDetails("source",primary); RefreshDetails("viewer",secondary);
+        }
         bool mixed=!String.Equals(hostPath,viewerPath,StringComparison.OrdinalIgnoreCase);
         // LoadFile keeps the named assemblies separate when using different releases in
         // one process. Their optional native payloads resolve next to their own EXEs.
@@ -1003,19 +1010,29 @@ internal static class DisplayLatency
 
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint dx,uint dy,int data,UIntPtr extra);
+    static void RefreshDetails(string role,Rectangle display)
+    {
+        int hz; uint numerator,denominator; long period;
+        int hr=Observer.DisplayRefresh(display.Left,display.Top,out hz,out numerator,out denominator,out period);
+        Console.WriteLine("DISPLAY REFRESH role={0} width={1} height={2} dm_frequency_hz={3} dwm_status={4:X8} dwm_global_rate={5}/{6} dwm_period_ms={7:F3}",
+            role,display.Width,display.Height,hz,hr,numerator,denominator,Ms(period));
+    }
     static void SourceCapacity(string app)
     {
         var release=Assembly.LoadFile(Path.GetFullPath(app));
         var type=release.GetType("DuetDesk.HostEngine+MonitorFrame",true);
         var capture=type.GetMethod("Capture",Instance,null,new[]{typeof(int)},null);
         var bounds=Screen.PrimaryScreen.Bounds;
+        RefreshDetails("source",bounds);
         using(var desktop=new SourceDesktop(bounds)) {
             foreach(int rate in new[]{30,60}) {
-                foreach(string path in new[]{"compositor","DXGI","GDI","WGC","WGC","GDI","DXGI","compositor"}) {
+                var methods=new[]{"compositor","DXGI","GDI","WGC","WGC-full","DXGI-full"};
+                foreach(string path in methods.Concat(methods.Reverse())) {
                     diagnosticEpoch++;
-                    bool compositor=path=="compositor" || path=="WGC";
+                    bool compositor=path!="DXGI" && path!="GDI";
+                    int backend=path=="compositor" ? 1 : path=="WGC" ? 2 : path=="WGC-full" ? 3 : path=="DXGI-full" ? 4 : 0;
                     Observer selected;
-                    try { selected=new Observer(bounds,bounds.Size,compositor,compositor ? (path=="WGC" ? 2 : 1) : 0); }
+                    try { selected=new Observer(bounds,bounds.Size,compositor,backend); }
                     catch(NotSupportedException e) { Console.WriteLine("SOURCE CAPACITY unavailable={0} rate={1} reason={2}",path,rate,e.Message); continue; }
                     using(var frame=compositor ? null : (IDisposable)Activator.CreateInstance(type,Instance,null,
                             new object[]{bounds,path=="DXGI",bounds.Size},null))

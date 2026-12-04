@@ -2,6 +2,8 @@
 #include <windows.h>
 #include <roapi.h>
 #include <d3d11.h>
+#include <dwmapi.h>
+#pragma comment(lib,"dwmapi.lib")
 #include <dxgi1_2.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -11,6 +13,7 @@
 #include <algorithm>
 #include <memory>
 #include <cstring>
+#include <vector>
 
 using namespace winrt;
 using namespace winrt::Windows::Graphics::Capture;
@@ -34,6 +37,8 @@ struct Observer {
     Direct3D11CaptureFramePool pool{nullptr};
     GraphicsCaptureSession session{nullptr};
     int left, width, row[2];
+    int fullWidth=0, fullHeight=0;
+    std::vector<unsigned char> packed;
     LARGE_INTEGER frequency{};
     Observer(int x, int w, int center, int footer) : left(x), width(w), row{center,footer} {
         QueryPerformanceFrequency(&frequency);
@@ -42,7 +47,8 @@ struct Observer {
         check_hresult(D3D11CreateDevice(adapter,type,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,
             device.put(),nullptr,context.put()));
         D3D11_TEXTURE2D_DESC desc{};
-        desc.Width=width; desc.Height=2; desc.MipLevels=desc.ArraySize=1; desc.SampleDesc.Count=1;
+        desc.Width=fullWidth ? fullWidth : width; desc.Height=fullHeight ? fullHeight : 2;
+        desc.MipLevels=desc.ArraySize=1; desc.SampleDesc.Count=1;
         desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM; desc.Usage=D3D11_USAGE_STAGING; desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
         check_hresult(device->CreateTexture2D(&desc,nullptr,staging.put()));
     }
@@ -82,6 +88,31 @@ struct Observer {
         session.StartCapture();
     }
     void readRows(ID3D11Texture2D* image,unsigned char* dest) {
+        if(fullWidth) {
+            D3D11_TEXTURE2D_DESC desc{};
+            image->GetDesc(&desc);
+            if(desc.Width!=static_cast<UINT>(fullWidth) || desc.Height!=static_cast<UINT>(fullHeight)) throw_hresult(E_INVALIDARG);
+            context->CopyResource(staging.get(),image);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            check_hresult(context->Map(staging.get(),0,D3D11_MAP_READ,0,&mapped));
+            for(int y=0;y<fullHeight;y++) {
+                auto input=static_cast<const unsigned char*>(mapped.pData)+static_cast<size_t>(y)*mapped.RowPitch;
+                auto bgr=packed.data()+static_cast<size_t>(y)*fullWidth*3;
+                for(int x=0;x<fullWidth;x++) {
+                    bgr[3*x]=input[4*x]; bgr[3*x+1]=input[4*x+1]; bgr[3*x+2]=input[4*x+2];
+                }
+            }
+            context->Unmap(staging.get(),0);
+            for(int i=0;i<2;i++) {
+                auto input=packed.data()+(static_cast<size_t>(row[i])*fullWidth+left)*3;
+                for(int x=0;x<width;x++) {
+                    auto output=dest+(i*width+x)*4;
+                    std::memcpy(output,input+x*3,3);
+                    output[3]=0xff;
+                }
+            }
+            return;
+        }
         for(int i=0;i<2;i++) {
             UINT x=left,y=row[i];
             D3D11_BOX box{x,y,0,x+static_cast<UINT>(width),y+1,1};
@@ -124,10 +155,35 @@ extern "C" __declspec(dllexport) HRESULT WINAPI OpenObserver(int method,int moni
         HMONITOR mon=MonitorFromPoint({monitorX,monitorY},MONITOR_DEFAULTTONULL);
         if(!mon || !handle) return E_INVALIDARG;
         auto obj=std::make_unique<Observer>(left,width,center,footer);
-        if(method==1) obj->openDuplication(mon); else obj->openWgc(mon);
+        if(method==3 || method==4) {
+            MONITORINFO info{sizeof(MONITORINFO)};
+            if(!GetMonitorInfo(mon,&info)) return HRESULT_FROM_WIN32(GetLastError());
+            obj->fullWidth=info.rcMonitor.right-info.rcMonitor.left;
+            obj->fullHeight=info.rcMonitor.bottom-info.rcMonitor.top;
+            obj->packed.resize(static_cast<size_t>(obj->fullWidth)*obj->fullHeight*3);
+        }
+        if(method==1 || method==4) obj->openDuplication(mon); else obj->openWgc(mon);
         *handle=obj.release();
         return S_OK;
     } catch(...) {return to_hresult();}
+}
+extern "C" __declspec(dllexport) HRESULT WINAPI DisplayRefresh(int x,int y,int* hz,unsigned int* numerator,unsigned int* denominator,
+        LONGLONG* period) noexcept {
+    MONITORINFOEXW info{};
+    info.cbSize=sizeof(info);
+    auto mon=MonitorFromPoint({x,y},MONITOR_DEFAULTTONULL);
+    if(!GetMonitorInfoW(mon,&info)) return HRESULT_FROM_WIN32(GetLastError());
+    DEVMODEW mode{};
+    mode.dmSize=sizeof(mode);
+    if(!EnumDisplaySettingsW(info.szDevice,ENUM_CURRENT_SETTINGS,&mode)) return E_FAIL;
+    *hz=mode.dmDisplayFrequency;
+    DWM_TIMING_INFO timing{sizeof(DWM_TIMING_INFO)};
+    HRESULT hr=DwmGetCompositionTimingInfo(nullptr,&timing);
+    if(SUCCEEDED(hr)) {
+        *numerator=timing.rateRefresh.uiNumerator; *denominator=timing.rateRefresh.uiDenominator;
+        *period=timing.qpcRefreshPeriod;
+    }
+    return hr;
 }
 extern "C" __declspec(dllexport) int WINAPI ReadObserver(Observer* obj,unsigned char* dest,LONGLONG* ticks,int* missed) noexcept {
     try {return obj->read(dest,ticks,missed);} catch(...) {return to_hresult();}
