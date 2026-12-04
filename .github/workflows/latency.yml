@@ -32,7 +32,7 @@ jobs:
           path: .qa-cache/usbmmidd_v2.zip
           key: qa-amyuni-629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51
           enableCrossOsArchive: true
-      - name: Verify the original vendor download before private CI caching
+      - name: Verify the original vendor download before CI caching
         shell: bash
         run: |
           set -euo pipefail

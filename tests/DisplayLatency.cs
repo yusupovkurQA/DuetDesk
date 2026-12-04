@@ -831,6 +831,13 @@ internal static class DisplayLatency
             remotePaint.Add(Ms(painted[i]-sourceDrawn));
             readback.Add(Ms(sampledAt[i]-painted[i]));
         }
+        if(verifyPaint) {
+            var stages=new[]{upstream,localPaint,remotePaint,readback};
+            var names=new[]{"HANDLER","SOURCEPAINT","REMOTEVIEW","COMPOSITE"};
+            for(int stage=0;stage<stages.Length;stage++) foreach(double elapsed in stages[stage])
+                Console.WriteLine("{0} SAMPLE version={1} pass={2} mode={3} elapsed_ms={4:F3}",
+                    names[stage],version,pass,scene.ToString().ToLowerInvariant(),elapsed);
+        }
         if(trackPaint) {
             long last=0;
             for(int i=1;i<=count;i++) if(painted[i]>=issued[i]) {
