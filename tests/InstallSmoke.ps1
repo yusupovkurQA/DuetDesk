@@ -145,6 +145,9 @@ function Test-VirtualDisplay {
         Invoke-DisplayCommand '--prepare-display'
         if (@(Measure-Desktops).Count -ne 2) { throw 'Repeated prepare changed the number of displays.' }
         try { Test-InstalledInput 2 } catch { $script:inputFailure = $_.Exception.Message; throw }
+        if ($hosted -and $version -ge [version]'1.5') {
+            & (Join-Path $PSScriptRoot 'Test-AdaptiveDisplay.ps1') -CurrentExe $exe -HostScreens 2
+        }
         if ($PreviousMsi) { & (Join-Path $PSScriptRoot 'Test-DisplayLatency.ps1') -PreviousMsi $PreviousMsi -CurrentExe $exe }
     } finally {
         if (Test-Path -LiteralPath (Join-Path $driverCache 'owned-device.txt')) {
@@ -188,6 +191,9 @@ try {
     if ($version -ge [version]'1.1' -and $hosted) {
         Assert-SingleWithoutDriver
         Test-InstalledInput 1
+        if ($version -ge [version]'1.5') {
+            & (Join-Path $PSScriptRoot 'Test-AdaptiveDisplay.ps1') -CurrentExe $exe -HostScreens 1
+        }
         Assert-SingleWithoutDriver
         Write-Host 'SINGLE PASS: GUI host, viewer, JPEG capture, mouse and keyboard on the sole OS screen without an optional driver.'
     }
