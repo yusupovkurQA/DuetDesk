@@ -6,6 +6,11 @@ on:
         description: Optional release tag to test alongside the signed audio device
         required: false
         type: string
+      vendorSetup:
+        description: Follow the published vendor GUI setup instructions on a fresh machine
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       tag:
@@ -41,11 +46,25 @@ jobs:
             if (!$exe -or $exe.VersionInfo.FileVersion -ne ($env:RELEASE.Substring(1) + '.0')) {throw 'Wrong executable version'}
             "DUET_AUDIO_EXE=$($exe.FullName)" >> $env:GITHUB_ENV
           }
+      - name: Exercise the manufacturer's original installer
+        if: inputs.vendorSetup == true
+        shell: powershell
+        run: ./tests/Test-AudioVendorSetup.ps1
+      - name: Save vendor window if installation failed
+        if: failure() && inputs.vendorSetup == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: vendor-install-window
+          retention-days: 1
+          path: ${{ runner.temp }}/duet-vendor-*.png
       - name: Check the virtual microphone and duplex TLS session
         shell: pwsh
+        env:
+          EXISTING_CABLE: ${{ inputs.vendorSetup }}
         run: |
           $options = @{}
           if ($env:DUET_AUDIO_EXE) { $options.CurrentExe = $env:DUET_AUDIO_EXE }
+          if ($env:EXISTING_CABLE -eq 'true') { $options.ExistingCable = $true }
           ./tests/Test-AudioDevices.ps1 @options
       - name: Check stereo loopback on a separate playback device
         if: ${{ !cancelled() && env.DUET_AUDIO_EXE != '' }}

@@ -1,12 +1,13 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.Media;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
+using NAudio.CoreAudioApi;
+using NAudio.Wave;
 
-// Only run on a disposable Actions Windows VM. SoundPlayer uses the ordinary OS
+// Only run on a disposable Actions Windows VM. NAudio uses the ordinary OS
 // playback path; the host capture comes from the unmodified installed release.
 internal static class LoopbackEndpointChecks
 {
@@ -45,7 +46,7 @@ internal static class LoopbackEndpointChecks
 
     static MemoryStream MakeStereoWave()
     {
-        const int rate=44100, frames=rate*3;
+        const int rate=44100, frames=rate*9;
         var stream=new MemoryStream();
         var w=new BinaryWriter(stream);
         w.Write(0x46464952); w.Write(36+frames*4); w.Write(0x45564157);
@@ -78,9 +79,12 @@ internal static class LoopbackEndpointChecks
         var open=type.GetMethod("Open",BindingFlags.Static|BindingFlags.NonPublic);
         var read=type.GetMethod("Read");
         using(var tone=MakeStereoWave())
-        using(var player=new SoundPlayer(tone))
+        using(var wave=new WaveFileReader(tone))
+        using(var endpoints=new MMDeviceEnumerator())
+        using(var output=endpoints.GetDefaultAudioEndpoint(DataFlow.Render,NAudio.CoreAudioApi.Role.Multimedia))
+        using(var player=new WasapiOut(output,AudioClientShareMode.Shared,false,40))
         using(var host=(IDisposable)open.Invoke(null,new object[]{true,false})) {
-            player.Load(); player.PlayLooping();
+            player.Init(wave); player.Play();
             try {
                 var elapsed=Stopwatch.StartNew();
                 int streak=0,observed=0,maxStreak=0;
@@ -94,7 +98,7 @@ internal static class LoopbackEndpointChecks
                     else streak=0;
                     maxStreak=Math.Max(streak,maxStreak);
                     if(streak>=10) {
-                        Console.WriteLine("OS DESKTOP LOOPBACK PASS source=44100Hz stereo independent=SoundPlayer capture=48000Hz signed16 stereo L=900Hz R=1700Hz consecutive_blocks={0} samples_per_channel={1}",streak,streak*480);
+                        Console.WriteLine("OS DESKTOP LOOPBACK PASS source=44100Hz stereo independent=NAudio capture=48000Hz signed16 stereo L=900Hz R=1700Hz consecutive_blocks={0} samples_per_channel={1}",streak,streak*480);
                         return;
                     }
                 }
@@ -115,8 +119,7 @@ internal static class LoopbackEndpointChecks
             var policy=(IPolicy)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")));
             string[] old={Default(all,0),Default(all,1),Default(all,2)};
             try {
-                // SoundPlayer opens the legacy default (console). DuetDesk captures
-                // the default multimedia endpoint. Select the same isolated device.
+                // Both the reference player and DuetDesk use the default multimedia endpoint.
                 for(int role=0;role<2;role++)policy.SetDefaultEndpoint(renderId,role);
                 for(int i=0;i<60 && (!Equals(Default(all,0),renderId) || !Equals(Default(all,1),renderId));i++)Thread.Sleep(100);
                 if(!Equals(Default(all,0),renderId) || !Equals(Default(all,1),renderId))throw new IOException("Windows did not select the test output.");

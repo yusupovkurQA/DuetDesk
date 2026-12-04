@@ -9,7 +9,9 @@ $release=(Get-Item -LiteralPath $CurrentExe).FullName
 $work=[IO.Directory]::CreateDirectory((Join-Path $env:RUNNER_TEMP ('duet-loopback-'+[guid]::NewGuid().ToString('N')))).FullName
 $compiler=Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $test=Join-Path $work 'LoopbackEndpointChecks.exe'
-& $compiler /nologo /target:exe /platform:x64 /optimize+ "/out:$test" "$PSScriptRoot\LoopbackEndpointChecks.cs"
+$reference=Join-Path $work 'NAudio.dll'
+Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'DuetAudioReference\NAudio.dll') -Destination $reference
+& $compiler /nologo /target:exe /platform:x64 /optimize+ "/r:$reference" "/out:$test" "$PSScriptRoot\LoopbackEndpointChecks.cs"
 if($LASTEXITCODE){throw 'Windows loopback fixture failed to compile.'}
 foreach ($service in 'AudioEndpointBuilder','Audiosrv') {
     Set-Service $service -StartupType Manual

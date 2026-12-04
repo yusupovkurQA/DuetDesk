@@ -1,6 +1,6 @@
 # Install the manufacturer's unmodified test endpoint on a disposable GitHub runner.
 # The cable package is downloaded directly for the test and is never part of the MSI.
-param([string]$CurrentExe)
+param([string]$CurrentExe,[switch]$ExistingCable)
 $ErrorActionPreference='Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_ACTIONS -ne 'true') {
     throw 'Audio endpoint fixtures require a disposable hosted Windows machine.'
@@ -27,36 +27,38 @@ foreach($service in 'AudioEndpointBuilder','Audiosrv') {
     Set-Service $service -StartupType Manual
     Start-Service $service
 }
-if ($CurrentExe) {
-    & $test no-cable (Get-Item $CurrentExe).FullName
-    if ($LASTEXITCODE) {throw 'Missing cable was not handled correctly.'}
+if (!$ExistingCable) {
+    if ($CurrentExe) {
+        & $test no-cable (Get-Item $CurrentExe).FullName
+        if ($LASTEXITCODE) {throw 'Missing cable was not handled correctly.'}
+    }
+    $zip=Join-Path $work 'VBCABLE_Driver_Pack46.zip'
+    $uri='https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip'
+    Invoke-WebRequest -UseBasicParsing $uri -OutFile $zip
+    if ((Get-FileHash $zip).Hash -ne 'BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90') {
+        throw 'Unexpected official cable package.'
+    }
+    $driver=Join-Path $work 'manufacturer'
+    Expand-Archive -LiteralPath $zip -DestinationPath $driver
+    $inf=Get-ChildItem $driver -Recurse -Filter 'vbMmeCable64_win10.inf' | Select-Object -First 1
+    $signature=Get-AuthenticodeSignature -LiteralPath (Join-Path $inf.DirectoryName 'vbaudio_cable64_win10.cat')
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike '*Microsoft Windows Hardware Compatibility Publisher*') {
+        throw "Invalid manufacturer driver catalog: $($signature.Status)"
+    }
+    # The signed vendor GUI paints its own buttons. Register this exact root-enumerated
+    # test device on the disposable machine using the same PnP utility as display QA.
+    $devZip=Join-Path $work 'usbmmidd_v2.zip'
+    Invoke-WebRequest -UseBasicParsing 'https://www.amyuni.com/downloads/usbmmidd_v2.zip' -OutFile $devZip
+    if ((Get-FileHash $devZip).Hash -ne '629B51E9944762BAE73948171C65D09A79595CF4C771A82EBC003FBBA5B24F51') {
+        throw 'Unexpected PnP tool package.'
+    }
+    $devExtract=Join-Path $work 'pnputil-fixture'
+    Expand-Archive -LiteralPath $devZip -DestinationPath $devExtract
+    $tool=Get-ChildItem $devExtract -Recurse -Filter deviceinstaller64.exe | Select-Object -First 1
+    Push-Location -LiteralPath $inf.DirectoryName
+    try { & $tool.FullName install $inf.Name VBAudioVACWDM; if($LASTEXITCODE -notin 0,1){throw "PnP registration returned $LASTEXITCODE"} }
+    finally { Pop-Location }
 }
-$zip=Join-Path $work 'VBCABLE_Driver_Pack46.zip'
-$uri='https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip'
-Invoke-WebRequest -UseBasicParsing $uri -OutFile $zip
-if ((Get-FileHash $zip).Hash -ne 'BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90') {
-    throw 'Unexpected official cable package.'
-}
-$driver=Join-Path $work 'manufacturer'
-Expand-Archive -LiteralPath $zip -DestinationPath $driver
-$inf=Get-ChildItem $driver -Recurse -Filter 'vbMmeCable64_win10.inf' | Select-Object -First 1
-$signature=Get-AuthenticodeSignature -LiteralPath (Join-Path $inf.DirectoryName 'vbaudio_cable64_win10.cat')
-if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike '*Microsoft Windows Hardware Compatibility Publisher*') {
-    throw "Invalid manufacturer driver catalog: $($signature.Status)"
-}
-# The signed vendor GUI paints its own buttons. Register this exact root-enumerated
-# test device on the disposable machine using the same PnP utility as display QA.
-$devZip=Join-Path $work 'usbmmidd_v2.zip'
-Invoke-WebRequest -UseBasicParsing 'https://www.amyuni.com/downloads/usbmmidd_v2.zip' -OutFile $devZip
-if ((Get-FileHash $devZip).Hash -ne '629B51E9944762BAE73948171C65D09A79595CF4C771A82EBC003FBBA5B24F51') {
-    throw 'Unexpected PnP tool package.'
-}
-$devExtract=Join-Path $work 'pnputil-fixture'
-Expand-Archive -LiteralPath $devZip -DestinationPath $devExtract
-$tool=Get-ChildItem $devExtract -Recurse -Filter deviceinstaller64.exe | Select-Object -First 1
-Push-Location -LiteralPath $inf.DirectoryName
-try { & $tool.FullName install $inf.Name VBAudioVACWDM; if($LASTEXITCODE -notin 0,1){throw "PnP registration returned $LASTEXITCODE"} }
-finally { Pop-Location }
 Restart-Service Audiosrv -Force
 Get-Service AudioEndpointBuilder,Audiosrv | Select-Object Name,Status | Format-Table | Out-Host
 Get-PnpDevice -Class Media,AudioEndpoint -PresentOnly | Select-Object Class,FriendlyName,Status,Problem | Format-Table | Out-Host
