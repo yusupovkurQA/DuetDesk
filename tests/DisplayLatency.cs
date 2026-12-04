@@ -347,7 +347,7 @@ internal static class DisplayLatency
     sealed class Source : Form
     {
         [DllImport("DisplayObserver.dll")] static extern int OpenFlipDocument(IntPtr parent,int w,int h,Rectangle marker,byte[] content,int bytes,out IntPtr handle);
-        [DllImport("DisplayObserver.dll")] static extern int ShowFlipDocument(IntPtr handle,int row,int serial);
+        [DllImport("DisplayObserver.dll")] static extern int ShowFlipDocument(IntPtr handle,int row,int serial,out long begin,out long end);
         [DllImport("DisplayObserver.dll")] static extern void CloseFlipDocument(IntPtr handle);
         IntPtr flip;
         readonly Bitmap document, noise;
@@ -419,7 +419,7 @@ internal static class DisplayLatency
             Array.Clear(Drawn,0,Drawn.Length);
             Activate(); SetForegroundWindow(Handle);
             Refresh();
-            if(flip!=IntPtr.Zero) Marshal.ThrowExceptionForHR(ShowFlipDocument(flip,0,Calibration));
+            if(flip!=IntPtr.Zero) PublishFlip(0,Calibration);
         }
         internal void StartFlipDocument()
         {
@@ -428,6 +428,12 @@ internal static class DisplayLatency
             Marshal.ThrowExceptionForHR(OpenFlipDocument(Handle,Width,Height,new Rectangle(m.Left,m.Top,m.Right,m.Bottom),
                 refData,refData.Length,out flip));
             Console.WriteLine("INTEGRITY SOURCE-RENDERER D3D11 flip-discard sync_interval=1 surfaces=2");
+        }
+        void PublishFlip(int firstRow,int serial)
+        {
+            long begin,end;
+            Marshal.ThrowExceptionForHR(ShowFlipDocument(flip,firstRow,serial,out begin,out end));
+            Console.WriteLine("INTEGRITY SUBMIT serial={0} begin_qpc={1} end_qpc={2} qpc_frequency={3}",serial,begin,end,Stopwatch.Frequency);
         }
         internal byte[] ReferenceDocument()
         {
@@ -446,7 +452,7 @@ internal static class DisplayLatency
             sequence = step;
             offset = scene == Scene.Scroll ? step * DocumentRow : scene == Scene.Stress ? (step * 11) % 61 : 0;
             if(flip!=IntPtr.Zero) {
-                Marshal.ThrowExceptionForHR(ShowFlipDocument(flip,offset,sequence));
+                PublishFlip(offset,sequence);
                 Interlocked.Exchange(ref Drawn[step],Now); return;
             }
             if (IsKey(scene)) {
@@ -835,8 +841,8 @@ internal static class DisplayLatency
                                     bad++;
                                     if(bad<=2) observer.SaveScrollEvidence(content,serial,pass,"source-"+mode,bad);
                                 }
-                                Console.WriteLine("INTEGRITY SOURCE pass={0} mode={1} serial={2} different_pixels={3} wrong_grid_cells={4}",
-                                    pass,mode,serial,different,cells);
+                                Console.WriteLine("INTEGRITY SOURCE pass={0} mode={1} serial={2} different_pixels={3} wrong_grid_cells={4} capture_qpc={5} read_qpc={6}",
+                                    pass,mode,serial,different,cells,observer.Timestamp,Now);
                             }
                             timer.Until(Now+Ticks(2));
                         }

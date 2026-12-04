@@ -261,7 +261,7 @@ struct FlipDocument {
         for(size_t i=0;i<image.size();i++) image[i]=content[i*3]|(static_cast<unsigned int>(content[i*3+1])<<8)|
             (static_cast<unsigned int>(content[i*3+2])<<16)|0xff000000u;
     }
-    void show(int row,int serial) {
+    void show(int row,int serial,LONGLONG* begin,LONGLONG* end) {
         if(row<0 || static_cast<size_t>(row+height)*width>image.size()) throw_hresult(E_INVALIDARG);
         com_ptr<ID3D11Texture2D> back;
         check_hresult(chain->GetBuffer(0,IID_PPV_ARGS(back.put())));
@@ -275,7 +275,11 @@ struct FlipDocument {
         context->UpdateSubresource(back.get(),0,&box,digits.data(),w*4,0);
         // The entire page and its serial are queued to the same back buffer before
         // a single vsync-aligned flip. No GDI drawing or subregion presents occur.
-        check_hresult(chain->Present(1,0));
+        LARGE_INTEGER time{};
+        QueryPerformanceCounter(&time); *begin=time.QuadPart;
+        HRESULT hr=chain->Present(1,0);
+        QueryPerformanceCounter(&time); *end=time.QuadPart;
+        check_hresult(hr);
     }
 };
 }
@@ -287,7 +291,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI OpenFlipDocument(HWND parent,int
         obj->open(parent,content,bytes/(3*w)); *handle=obj.release(); return S_OK;
     } catch(...) {return to_hresult();}
 }
-extern "C" __declspec(dllexport) HRESULT WINAPI ShowFlipDocument(FlipDocument* obj,int row,int serial) noexcept {
-    try {obj->show(row,serial);return S_OK;} catch(...) {return to_hresult();}
+extern "C" __declspec(dllexport) HRESULT WINAPI ShowFlipDocument(FlipDocument* obj,int row,int serial,LONGLONG* begin,LONGLONG* end) noexcept {
+    try {obj->show(row,serial,begin,end);return S_OK;} catch(...) {return to_hresult();}
 }
 extern "C" __declspec(dllexport) void WINAPI CloseFlipDocument(FlipDocument* obj) noexcept {delete obj;}
