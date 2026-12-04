@@ -1,6 +1,6 @@
 # Install the manufacturer's unmodified test endpoint on a disposable GitHub runner.
 # The cable package is downloaded directly for the test and is never part of the MSI.
-param([string]$CurrentExe,[switch]$ExistingCable)
+param([string]$CurrentExe,[switch]$ExistingCable,[switch]$ReferenceOnly)
 $ErrorActionPreference='Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_ACTIONS -ne 'true') {
     throw 'Audio endpoint fixtures require a disposable hosted Windows machine.'
@@ -20,6 +20,7 @@ $library=Join-Path $reference 'NAudio.dll'
 Copy-Item -LiteralPath (Join-Path $work 'naudio\lib\net35\NAudio.dll') -Destination $library -Force
 & $compiler /nologo /target:library /platform:x64 /optimize+ "/r:$library" ("/out:"+(Join-Path $reference 'AudioReference.dll')) "$PSScriptRoot\AudioReference.cs"
 if($LASTEXITCODE){throw 'Independent WASAPI client did not compile.'}
+if ($ReferenceOnly) {return}
 $test=Join-Path $work 'AudioEndpointChecks.exe'
 & $compiler /nologo /target:exe /platform:x64 /optimize+ /r:System.Windows.Forms.dll "/out:$test" "$PSScriptRoot\AudioEndpointChecks.cs"
 if($LASTEXITCODE){throw 'Audio endpoint fixture failed to compile.'}
@@ -59,8 +60,22 @@ if (!$ExistingCable) {
     try { & $tool.FullName install $inf.Name VBAudioVACWDM; if($LASTEXITCODE -notin 0,1){throw "PnP registration returned $LASTEXITCODE"} }
     finally { Pop-Location }
 }
+Write-Host "Hosted audio test session id=$((Get-Process -Id $PID).SessionId) name=$env:SESSIONNAME"
+foreach ($key in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone',
+                    'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone',
+                    'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged')) {
+    $previous=(Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).Value
+    Write-Host "Disposable VM recording permission: $key previously '$previous'"
+    [void](New-Item -Path $key -Force)
+    [void](New-ItemProperty -LiteralPath $key -Name Value -PropertyType String -Value Allow -Force)
+}
+$consent=Get-Service -Name camsvc -ErrorAction SilentlyContinue
+if ($consent) {
+    if ($consent.StartType -eq 'Disabled') {Set-Service camsvc -StartupType Manual}
+    Start-Service camsvc
+}
 Restart-Service Audiosrv -Force
-Get-Service AudioEndpointBuilder,Audiosrv | Select-Object Name,Status | Format-Table | Out-Host
+Get-Service AudioEndpointBuilder,Audiosrv,camsvc -ErrorAction SilentlyContinue | Select-Object Name,Status | Format-Table | Out-Host
 Get-PnpDevice -Class Media,AudioEndpoint -PresentOnly | Select-Object Class,FriendlyName,Status,Problem | Format-Table | Out-Host
 if ($CurrentExe) { & $test devices (Get-Item $CurrentExe).FullName }
 else { & $test devices }

@@ -88,6 +88,10 @@ internal static class AudioEndpointChecks
             NativeWrite(t,true,900,900);
             Console.WriteLine("OS MICROPHONE INJECTION PASS: DuetDesk mono 900 Hz reached separate Windows recording API.");
             return 0;
-        }catch(Exception e){Console.Error.WriteLine(e);return 1;}
+        }catch(Exception e){
+            for(Exception item=e;item!=null;item=item.InnerException)
+                Console.Error.WriteLine("{0} HRESULT=0x{1:X8}",item.GetType().Name,item.HResult);
+            Console.Error.WriteLine(e);return 1;
+        }
     }
 }

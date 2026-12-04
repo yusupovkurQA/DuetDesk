@@ -10,6 +10,10 @@ $work=[IO.Directory]::CreateDirectory((Join-Path $env:RUNNER_TEMP ('duet-loopbac
 $compiler=Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $test=Join-Path $work 'LoopbackEndpointChecks.exe'
 $reference=Join-Path $work 'NAudio.dll'
+if (!(Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'DuetAudioReference\AudioReference.dll')) -or
+    !(Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'DuetAudioReference\NAudio.dll'))) {
+    & (Join-Path $PSScriptRoot 'Test-AudioDevices.ps1') -ReferenceOnly
+}
 Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'DuetAudioReference\NAudio.dll') -Destination $reference
 & $compiler /nologo /target:exe /platform:x64 /optimize+ "/r:$reference" "/out:$test" "$PSScriptRoot\LoopbackEndpointChecks.cs"
 if($LASTEXITCODE){throw 'Windows loopback fixture failed to compile.'}
@@ -46,6 +50,5 @@ if (!$render) {
 $driver=Get-CimInstance Win32_PnPSignedDriver | Where-Object {$_.DeviceName -match 'Voicemeeter' -and $_.IsSigned} | Select-Object -First 1
 if (!$driver) {throw 'Expected a Windows-verified signed VAIO driver.'}
 Write-Host "Loopback test output $($render.FriendlyName) driver $($driver.DriverVersion) signed by $($driver.Signer)."
-$namePrefix=($render.FriendlyName -split ' \(')[0]
-& $test $release $render.InstanceId.Substring($prefix.Length) (Join-Path $PSScriptRoot 'Test-AudioSession.ps1') $namePrefix
+& $test $release $render.InstanceId.Substring($prefix.Length) (Join-Path $PSScriptRoot 'Test-AudioSession.ps1') $render.FriendlyName
 if ($LASTEXITCODE){throw 'Actual Windows loopback signal verification failed.'}

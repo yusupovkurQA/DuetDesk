@@ -121,8 +121,10 @@ internal static class LoopbackEndpointChecks
             try {
                 // Both the reference player and DuetDesk use the default multimedia endpoint.
                 for(int role=0;role<2;role++)policy.SetDefaultEndpoint(renderId,role);
-                for(int i=0;i<60 && (!Equals(Default(all,0),renderId) || !Equals(Default(all,1),renderId));i++)Thread.Sleep(100);
-                if(!Equals(Default(all,0),renderId) || !Equals(Default(all,1),renderId))throw new IOException("Windows did not select the test output.");
+                var ids=StringComparer.OrdinalIgnoreCase;
+                for(int i=0;i<60 && (!ids.Equals(Default(all,0),renderId) || !ids.Equals(Default(all,1),renderId));i++)Thread.Sleep(100);
+                if(!ids.Equals(Default(all,0),renderId) || !ids.Equals(Default(all,1),renderId))
+                    throw new IOException("Windows did not select test output "+renderId+"; console="+Default(all,0)+" multimedia="+Default(all,1));
                 CheckCaptured(release);
                 var test=new ProcessStartInfo {
                     FileName="pwsh.exe", UseShellExecute=false, CreateNoWindow=true,

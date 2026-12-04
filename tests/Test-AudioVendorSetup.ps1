@@ -138,10 +138,20 @@ try {
             Where-Object FriendlyName -like '*VB-Audio Virtual Cable*')
         $endpoints = @(Get-PnpDevice -Class AudioEndpoint -PresentOnly -Status OK -ErrorAction SilentlyContinue |
             Where-Object FriendlyName -like '*VB-Audio Virtual Cable*')
-        if ($media.Count -gt 0 -and ($endpoints | Where-Object FriendlyName -like '*CABLE Input*') -and
-            ($endpoints | Where-Object FriendlyName -like '*CABLE Output*')) {
-            Write-Host ('VENDOR GUI INSTALL PASS: ' + ($endpoints.FriendlyName -join ' / '))
-            return
+        if ($media.Count -gt 0 -and $endpoints.Count -ge 2) {
+            # WinServer can use its localized default pin names (e.g. Speakers)
+            # before a restart. Establish both roles on the actual new vendor PnP
+            # adapter; downstream tests play and record tones through these pins.
+            $owned = @($endpoints | Where-Object {
+                $parent = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_Parent').Data
+                $media.InstanceId -contains $parent
+            })
+            if (($owned | Where-Object InstanceId -like 'SWD\MMDEVAPI\{0.0.0.*') -and
+                ($owned | Where-Object InstanceId -like 'SWD\MMDEVAPI\{0.0.1.*')) {
+                foreach ($device in $owned) { Write-Host ("CABLE ENDPOINT: {0} [{1}]" -f $device.FriendlyName,$device.InstanceId) }
+                Write-Host ('VENDOR GUI INSTALL PASS: active capture and playback on ' + ($media.FriendlyName -join ' / '))
+                return
+            }
         }
         Start-Sleep -Milliseconds 1000
     } until ([datetime]::UtcNow -gt $limit)
@@ -150,9 +160,13 @@ try {
         [DuetVendorWindow]::Capture($process.MainWindowHandle,$process.Id,(Join-Path $env:RUNNER_TEMP 'duet-vendor-result.png'))
         Write-Host "Setup window after installation: $($process.MainWindowTitle)"
     }
+    foreach ($device in $endpoints) { Write-Host ("Audio endpoint after setup: {0} [{1}]" -f $device.FriendlyName,$device.InstanceId) }
     throw "Vendor GUI did not activate both audio endpoints before timeout. Media=$($media.Count), endpoints=$($endpoints.Count)."
 } finally {
     [void][DuetVendorWindow]::SetThreadDpiAwarenessContext($oldContext)
-    if (!$process.HasExited) { $process.Kill(); [void]$process.WaitForExit(3000) }
+    if (!$process.HasExited) {
+        [void]$process.CloseMainWindow()
+        if (!$process.WaitForExit(3000)) { $process.Kill(); [void]$process.WaitForExit(3000) }
+    }
     $process.Dispose()
 }

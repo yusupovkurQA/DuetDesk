@@ -39,8 +39,11 @@ internal static class InstalledViewerChecks
     {
         var type=Assembly.LoadFrom(path).GetType("DuetDesk.ControlWindow",true);
         using(var window=(Form)Activator.CreateInstance(type,true)) {
-            try {
-                window.Show(); Application.DoEvents();
+            Exception failure=null;
+            window.Shown += delegate {window.BeginInvoke(new MethodInvoker(delegate {
+              try {
+                Check(SynchronizationContext.Current is WindowsFormsSynchronizationContext,
+                    "Host controls must run on the Windows Forms dispatcher.");
                 var expand=Field<CheckBox>(window,"useSecondMonitor");
                 Check(!expand.Checked && !expand.Enabled,"A single-monitor PC should start with the second monitor option off and disabled.");
                 var tabs=Field<TabControl>(window,"tabs");
@@ -59,7 +62,11 @@ internal static class InstalledViewerChecks
                 start.PerformClick();
                 Wait(delegate {return !Field<bool>(window,"serving");},"Stop single-screen hosting in the UI.");
                 Console.WriteLine("SINGLE UI PASS: normal host button issued invitation on the sole OS display; optional setup was not selected");
-            } finally {window.Close();}
+              } catch(Exception error) {failure=error;}
+              finally {window.Close();}
+            }));};
+            Application.Run(window);
+            if(failure!=null) throw new Exception("Single-screen host UI check failed.",failure);
         }
     }
 
