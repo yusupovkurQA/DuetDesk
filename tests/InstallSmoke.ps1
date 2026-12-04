@@ -93,6 +93,29 @@ function Invoke-DisplayCommand([string]$mode) {
         if ($proc.ExitCode -ne 0) { throw "$mode returned $($proc.ExitCode)" }
     } finally { $proc.Dispose() }
 }
+
+function Test-InstalledInput {
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+        Write-Host 'INPUT SKIP: real input checks run only on a disposable GitHub-hosted desktop.'
+        return
+    }
+    $src = Join-Path $PSScriptRoot 'InstalledInputChecks.cs'
+    $manifest = Join-Path $PSScriptRoot 'app.manifest'
+    if (!(Test-Path -LiteralPath $manifest)) { $manifest = Join-Path (Split-Path -Parent $PSScriptRoot) 'src\app.manifest' }
+    $bin = Join-Path $logs 'InstalledInputChecks.exe'
+    $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    & $csc /nologo /target:exe /platform:x64 /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll "/win32manifest:$manifest" "/out:$bin" $src
+    if ($LASTEXITCODE) {throw 'Could not compile installed input checks.'}
+    $out = Join-Path $logs 'input.txt'
+    $err = Join-Path $logs 'input-errors.txt'
+    $child = Start-Process -FilePath $bin -ArgumentList ('"' + $exe + '"') -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
+    try {
+        if (!$child.WaitForExit(70000)) { $child.Kill(); throw 'Input check timed out.' }
+        Get-Content -LiteralPath $out,$err | Out-Host
+        if ($child.ExitCode -ne 0) {throw "Input checks failed (exit $($child.ExitCode))."}
+        Write-Host 'INPUT PASS: installed application sends real input to the test windows on the disposable desktop.'
+    } finally { $child.Dispose() }
+}
 function Test-VirtualDisplay {
     $before = @(Measure-Desktops)
     $sid = (Get-Process -Id $PID).SessionId
@@ -110,6 +133,7 @@ function Test-VirtualDisplay {
         if ($after.Count -ne 2) { throw "Expected 2 separate desktops, got $($after -join ';')" }
         Invoke-DisplayCommand '--prepare-display'
         if (@(Measure-Desktops).Count -ne 2) { throw 'Repeated prepare changed the number of displays.' }
+        try { Test-InstalledInput } catch { $script:inputFailure = $_.Exception.Message; throw }
     } finally {
         if (Test-Path -LiteralPath (Join-Path $cache 'owned-device.txt')) {
             Invoke-DisplayCommand '--remove-display'
@@ -129,6 +153,7 @@ function Test-VirtualDisplay {
 $installed = $false
 $ui = $null
 $displayFailure = $null
+$script:inputFailure = $null
 try {
     Invoke-Package '/i' 'install.log'
     $installed = $true
@@ -171,6 +196,7 @@ try {
     }
 }
 Write-Host 'BASIC PASS: machine-wide install, shortcut, version, private local-subnet firewall rule, idle GUI, uninstall and cleanup.'
+if ($script:inputFailure) { throw $script:inputFailure }
 if ($displayFailure) {
     if ((Get-CimInstance Win32_OperatingSystem).ProductType -eq 1) { throw "Virtual display test failed on client Windows: $displayFailure" }
     Write-Host 'DISPLAY RESULT: unavailable on this Windows Server runner; check separately on Windows 11.'
