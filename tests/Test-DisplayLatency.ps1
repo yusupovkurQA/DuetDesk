@@ -86,7 +86,7 @@ foreach ($order in $orders) {
         $exitCode = $LASTEXITCODE
         $cases | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding utf8
         if ($samples.Count -gt $before) {
-            $samples.GetRange($before, $samples.Count-$before) | Export-Csv -LiteralPath $raw -NoTypeInformation -Append -Encoding utf8
+            $samples.GetRange($before, $samples.Count-$before) | Export-Csv -LiteralPath $raw -NoTypeInformation -Append:($before -gt 0) -Encoding utf8
         }
         if ($exitCode) { throw "Screen-to-screen latency benchmark failed in pass $order for $app." }
     }
