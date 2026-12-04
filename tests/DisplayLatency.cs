@@ -1154,6 +1154,58 @@ internal static class DisplayLatency
         var graphics=fast.GetType().GetProperty("Graphics",Instance);
         return graphics!=null && (bool)graphics.GetValue(fast,null) ? "WGC" : "DXGI";
     }
+    static void SourceIdle(string app)
+    {
+        var release=Assembly.LoadFile(Path.GetFullPath(app));
+        var type=release.GetType("DuetDesk.HostEngine+MonitorFrame",true);
+        var field=type.GetField("fast",Instance);
+        var fallback=field.FieldType.GetMethod("TryOpen",Static,null,new[]{typeof(Rectangle),typeof(int),typeof(int),typeof(bool)},null);
+        var capture=type.GetMethod("Capture",Instance,null,new[]{typeof(int)},null);
+        var bounds=Screen.PrimaryScreen.Bounds;
+        using(var desktop=new SourceDesktop(bounds))
+        using(var observer=new Observer(bounds,bounds.Size,false))
+        using(var timer=new Deadline()) {
+            var source=desktop.Window;
+            foreach(bool preferWgc in new[]{true,false,false,true})
+            using(var frame=(IDisposable)Activator.CreateInstance(type,Instance,null,new object[]{bounds,preferWgc,bounds.Size},null)) {
+                if(!preferWgc) field.SetValue(frame,fallback.Invoke(null,new object[]{bounds,bounds.Width,bounds.Height,false}));
+                string backend=SourceBackend(type,frame);
+                if(backend!=(preferWgc ? "WGC" : "DXGI")) throw new IOException("Idle trial did not open the requested backend: "+backend);
+                diagnosticEpoch++;
+                source.Invoke(new MethodInvoker(delegate {source.Reset(Scene.Click);}));
+                var target=new Point(bounds.Left+bounds.Width/2,bounds.Top+ProbeY(bounds.Height));
+                if(!SetCursorPos(target.X,target.Y) || WindowFromPoint(target)!=source.Handle) throw new IOException("Click escaped the fixture.");
+                var stride=(int)type.GetField("stride",Instance).GetValue(frame);
+                var pixels=(IntPtr)type.GetField("pixels",Instance).GetValue(frame);
+                Func<int> read=delegate {
+                    capture.Invoke(frame,new object[]{0}); bool ok;
+                    int serial=observer.BgrFrame(pixels,stride,Scene.Click,out ok);
+                    return ok ? serial : -1;
+                };
+                long start=Now;
+                while(read()!=Calibration) {
+                    if(Now-start>Ticks(4000)) throw new IOException("Missing initial source click marker.");
+                    timer.Until(Now+Ticks(1));
+                }
+                var first=new List<double>(); var postDraw=new List<double>();
+                for(int id=1;id<=32;id++) {
+                    long due=Now+Ticks(150+(id*7)%29);
+                    while(Now<due) {read(); timer.Until(Math.Min(due,Now+Ticks(2)));}
+                    long sent=Now; mouse_event(0x0002,0,0,0,UIntPtr.Zero); mouse_event(0x0004,0,0,0,UIntPtr.Zero);
+                    while(read()!=id) {
+                        if(Now-sent>Ticks(3000)) throw new IOException("Missing isolated source click "+id+" in "+backend);
+                        timer.Until(Now+Ticks(1));
+                    }
+                    long found=Now,drawn=Interlocked.Read(ref source.Drawn[id]);
+                    first.Add(Ms(found-sent));
+                    if(drawn!=0) postDraw.Add(Ms(found-drawn));
+                    Console.WriteLine("IDLECLICK sample backend={0} serial={1} latency_ms={2:F3}",backend,id,Ms(found-sent));
+                }
+                Console.WriteLine("IDLECLICK summary version={0} backend_start={1} backend_end={2} captures={3} clicks_p50_ms={4:F2} clicks_p95_ms={5:F2} draw_to_capture_p50_ms={6} draw_to_capture_p95_ms={7}",
+                    release.GetName().Version,backend,SourceBackend(type,frame),first.Count,P(first,.5),P(first,.95),PercentileOrNA(postDraw,.5),PercentileOrNA(postDraw,.95));
+            }
+        }
+    }
     static void SourceCapacity(string app)
     {
         var release=Assembly.LoadFile(Path.GetFullPath(app));
@@ -1246,6 +1298,7 @@ internal static class DisplayLatency
                 Environment.GetEnvironmentVariable("RUNNER_OS")!="Windows" || !Environment.UserInteractive)
                 throw new InvalidOperationException("Run the two-output test on the disposable Windows runner.");
             if(args.Length==2 && args[1]=="--source-capacity") { SourceCapacity(args[0]); return 0; }
+            if(args.Length==2 && args[1]=="--idle-clicks") { SourceIdle(args[0]); return 0; }
             if(args.Length==2 && args[1]=="--prepare-fixture") {
                 // In the disposable VM call the application's display provisioner directly so
                 // CI can record errors that the end-user command otherwise shows in a modal dialog.

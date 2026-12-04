@@ -4,7 +4,7 @@ param(
     [switch]$DuplexComparison,
     [switch]$ClicksOnly,
     [switch]$PrepareDisplays,
-    [ValidateSet('motion','input','source','quick','quickinput','scroll60','integrity','trace')][string]$Workload,
+    [ValidateSet('motion','input','source','quick','quickinput','scroll60','integrity','trace','idleclick')][string]$Workload,
     [string]$MiddleMsi
 )
 $ErrorActionPreference = 'Stop'
@@ -47,6 +47,11 @@ $current = Get-Item -LiteralPath $CurrentExe
 if ($PrepareDisplays) {
     & $test $current.FullName --prepare-fixture
     if ($LASTEXITCODE) { throw 'Could not provide two extended Windows surfaces.' }
+}
+if ($Workload -eq 'idleclick') {
+    & $test $current.FullName --idle-clicks | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'DuetDesk-idle-clicks.txt')
+    if ($LASTEXITCODE) {throw 'Isolated source click comparison failed.'}
+    return
 }
 if ($Workload -eq 'source') {
     & $test $current.FullName --source-capacity | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'DuetDesk-source-capacity.txt')
