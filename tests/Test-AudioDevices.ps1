@@ -83,4 +83,12 @@ if($LASTEXITCODE){throw 'Audio endpoint signal verification failed.'}
 if ($CurrentExe) {
     & (Join-Path $PSScriptRoot 'Test-AudioSession.ps1') -CurrentExe $CurrentExe
     & (Join-Path $PSScriptRoot 'Test-AudioSession.ps1') -CurrentExe $CurrentExe -Cable
+    $cable=@(Get-PnpDevice -Class Media -PresentOnly | Where-Object {
+        $_.FriendlyName -eq 'VB-Audio Virtual Cable' -and $_.InstanceId -like 'ROOT\MEDIA\*' -and
+        @( (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds').Data ) -contains 'VBAudioVACWDM'
+    })
+    if ($cable.Count -ne 1){throw 'Expected one positively identified test cable for the removal check.'}
+    $env:DUET_TEST_CABLE_INSTANCE=$cable[0].InstanceId
+    try { & (Join-Path $PSScriptRoot 'Test-AudioSession.ps1') -CurrentExe $CurrentExe -HotUnplug }
+    finally { Remove-Item Env:\DUET_TEST_CABLE_INSTANCE }
 }

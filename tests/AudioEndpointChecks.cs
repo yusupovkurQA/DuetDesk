@@ -51,6 +51,15 @@ internal static class AudioEndpointChecks
         public void Dispose(){source.Dispose();}
     }
     static object Call(Type t,object instance,string op,params object[] args){return t.GetMethod(op,Methods).Invoke(instance,args);}
+    internal static void WaitAvailable(){
+        var api=Reference.GetType("AudioReference",true);
+        var deadline=Stopwatch.StartNew();
+        while(deadline.ElapsedMilliseconds<12000){
+            if((bool)Call(api,null,"Available"))return;
+            Thread.Sleep(250);
+        }
+        throw new IOException("Test endpoints not activated");
+    }
     static void NativeWrite(Type t,bool mic,int left,int right){
         using(var record=new Recording()){
             Exception failure=null;
@@ -78,8 +87,7 @@ internal static class AudioEndpointChecks
                     Console.WriteLine("OS NO-CABLE PASS: missing mic destination reported; no fallback to another render device.");return 0;}throw;}
                 throw new IOException("Missing cable silently rerouted mic audio");
             }
-            var api=Reference.GetType("AudioReference",true);var deadline=Stopwatch.StartNew();while(!(bool)Call(api,null,"Available") && deadline.ElapsedMilliseconds<12000)Thread.Sleep(500);
-            Check((bool)Call(api,null,"Available"),"Test endpoints not activated");
+            WaitAvailable();
             try{
                 using(var record=new Recording())using(var generator=new Source(700,1100))
                     Check(record.WaitTone(700,1100,5000),"Independent reference loop failed");
