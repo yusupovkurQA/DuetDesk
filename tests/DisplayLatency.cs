@@ -799,7 +799,9 @@ internal static class DisplayLatency
         {
             worker=new Thread(delegate() {
                 try {
-                    using(var observer=new Observer(bounds,bounds.Size,true,4))
+                    // The 1.7 host already owns the same process's DXGI duplication for
+                    // this output. WGC can independently observe either host version.
+                    using(var observer=new Observer(bounds,bounds.Size,true,3))
                     using(var timer=new Deadline()) {
                         long last=0;
                         int frames=0,bad=0;
