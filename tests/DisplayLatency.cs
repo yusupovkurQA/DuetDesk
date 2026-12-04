@@ -346,6 +346,10 @@ internal static class DisplayLatency
 
     sealed class Source : Form
     {
+        [DllImport("DisplayObserver.dll")] static extern int OpenFlipDocument(IntPtr parent,int w,int h,Rectangle marker,byte[] content,int bytes,out IntPtr handle);
+        [DllImport("DisplayObserver.dll")] static extern int ShowFlipDocument(IntPtr handle,int row,int serial);
+        [DllImport("DisplayObserver.dll")] static extern void CloseFlipDocument(IntPtr handle);
+        IntPtr flip;
         readonly Bitmap document, noise;
         readonly Bitmap[] pages=new Bitmap[7];
         readonly Font font = new Font("Consolas", 13, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -415,6 +419,15 @@ internal static class DisplayLatency
             Array.Clear(Drawn,0,Drawn.Length);
             Activate(); SetForegroundWindow(Handle);
             Refresh();
+            if(flip!=IntPtr.Zero) Marshal.ThrowExceptionForHR(ShowFlipDocument(flip,0,Calibration));
+        }
+        internal void StartFlipDocument()
+        {
+            var refData=ReferenceDocument();
+            var m=Marker(ClientSize);
+            Marshal.ThrowExceptionForHR(OpenFlipDocument(Handle,Width,Height,new Rectangle(m.Left,m.Top,m.Right,m.Bottom),
+                refData,refData.Length,out flip));
+            Console.WriteLine("INTEGRITY SOURCE-RENDERER D3D11 flip-discard sync_interval=1 surfaces=2");
         }
         internal byte[] ReferenceDocument()
         {
@@ -432,6 +445,10 @@ internal static class DisplayLatency
             Interlocked.Exchange(ref Received[step],Now);
             sequence = step;
             offset = scene == Scene.Scroll ? step * DocumentRow : scene == Scene.Stress ? (step * 11) % 61 : 0;
+            if(flip!=IntPtr.Zero) {
+                Marshal.ThrowExceptionForHR(ShowFlipDocument(flip,offset,sequence));
+                Interlocked.Exchange(ref Drawn[step],Now); return;
+            }
             if (IsKey(scene)) {
                 typed += "x";
                 Invalidate(EditArea);
@@ -466,6 +483,8 @@ internal static class DisplayLatency
         }
         protected override void OnPaint(PaintEventArgs e)
         {
+            // A missing child GPU surface must fail marker calibration.
+            if(flip!=IntPtr.Zero) { e.Graphics.Clear(Color.Magenta); return; }
             var clip = e.ClipRectangle;
             var bitmap = scene==Scene.Redraw ? pages[sequence%pages.Length] : scene==Scene.Stress ? noise : document;
             e.Graphics.DrawImage(bitmap,clip,new Rectangle(clip.X,clip.Y+offset,clip.Width,clip.Height),GraphicsUnit.Pixel);
@@ -497,6 +516,7 @@ internal static class DisplayLatency
         }
         protected override void Dispose(bool disposing)
         {
+            if(flip!=IntPtr.Zero) {CloseFlipDocument(flip);flip=IntPtr.Zero;}
             if (disposing) { document.Dispose(); noise.Dispose(); foreach(var page in pages) page.Dispose(); font.Dispose(); }
             base.Dispose(disposing);
         }
@@ -839,7 +859,8 @@ internal static class DisplayLatency
         string mode=scene.ToString().ToLowerInvariant()+(rate==60 ? "60" : "");
         Calibrate(source,observer,scene);
         string work=Environment.GetEnvironmentVariable("DUET_QA_SCENES");
-        bool auditScroll=work=="integrity" || work=="trace";
+        bool trace=work=="trace" || work=="atomic";
+        bool auditScroll=work=="integrity" || trace;
         byte[] reference=auditScroll ? (byte[])source.Invoke(new Func<byte[]>(source.ReferenceDocument)) : null;
         int auditFrames=0,auditExact=0,auditWrongCells=0,auditStrong=0,auditSerialRegressions=0,auditLatest=0,auditColorEvidence=0;
         long auditStamp=0;
@@ -868,10 +889,10 @@ internal static class DisplayLatency
         bool trackPaint=probe!=null && (keys || Environment.GetEnvironmentVariable("DUET_QA_HIGH_RESOLUTION")=="1");
         if(trackPaint) view.Invoke(new MethodInvoker(delegate {
             probe.Begin(scene,painted);
-            if(work=="trace") probe.GridAudit=(serial,wrong)=>Console.WriteLine("INTEGRITY CANVAS pass={0} mode={1} serial={2} wrong_grid_cells={3}",
+            if(trace) probe.GridAudit=(serial,wrong)=>Console.WriteLine("INTEGRITY CANVAS pass={0} mode={1} serial={2} wrong_grid_cells={3}",
                 pass,mode,serial,wrong);
         }));
-        var sourceAudit=work=="trace" ? new SourceScrollAudit(bounds,source,reference,pass,mode,count) : null;
+        var sourceAudit=trace ? new SourceScrollAudit(bounds,source,reference,pass,mode,count) : null;
         long bytes=Interlocked.Read(ref relay.VideoBytes), origin=Now;
         Exception driverFailure=null;
         var sender=new Thread(delegate() {
@@ -1139,13 +1160,15 @@ internal static class DisplayLatency
                         if(Now-start>Ticks(15000)) throw new TimeoutException("Viewer did not open.");
                         if(view==null) Thread.Sleep(10);
                     }
+                    bool audit=workload=="integrity" || workload=="trace" || workload=="atomic";
+                    if(workload=="atomic") desktop.Window.Invoke(new MethodInvoker(desktop.Window.StartFlipDocument));
                     using(var sidecar=externalAudio ? new Sidecar(relay,cert,pin,audio,log) : null)
-                    using(var observer=new Observer(secondary,primary.Size,true,(workload=="integrity" || workload=="trace") ? 4 : 0)) {
+                    using(var observer=new Observer(secondary,primary.Size,true,audit ? 4 : 0)) {
                         PaintedFrames probe=(PaintedFrames)view.Invoke(new Func<PaintedFrames>(()=>
                             a.GetName().Version>=new Version(1,2) ? new PaintedFrames(view,primary.Size) : null));
                         try {
                             bool v18=Environment.GetEnvironmentVariable("DUET_QA_SERIES")=="1.8";
-                            var scenes=workload=="hint" ? new Scene[0] : (workload=="integrity" || workload=="trace") ? new[]{Scene.Scroll,Scene.Scroll} :
+                            var scenes=workload=="hint" ? new Scene[0] : audit ? new[]{Scene.Scroll,Scene.Scroll} :
                                 workload=="quick" ? new[]{Scene.Scroll,Scene.Scroll,Scene.Redraw} :
                                 workload=="scroll60" ? new[]{Scene.Scroll} :
                                 workload=="motion" && v18 ? new[]{Scene.Scroll,Scene.Scroll,Scene.Stress,Scene.Redraw} :

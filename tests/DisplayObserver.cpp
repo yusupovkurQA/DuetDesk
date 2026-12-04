@@ -227,3 +227,67 @@ extern "C" __declspec(dllexport) const unsigned char* WINAPI LastFullImage(Obser
     return obj && obj->fullWidth ? obj->packed.data() : nullptr;
 }
 extern "C" __declspec(dllexport) void WINAPI CloseObserver(Observer* obj) noexcept { delete obj; }
+
+namespace {
+struct FlipDocument {
+    HWND child{};
+    com_ptr<ID3D11Device> device;
+    com_ptr<ID3D11DeviceContext> context;
+    com_ptr<IDXGISwapChain1> chain;
+    int width,height;
+    RECT marker;
+    std::vector<unsigned int> image, digits;
+    FlipDocument(int w,int h,RECT m) : width(w),height(h),marker(m),digits((m.right-m.left)*(m.bottom-m.top)) {}
+    ~FlipDocument() { chain=nullptr; if(child) DestroyWindow(child); }
+    void open(HWND parent,const unsigned char* content,int rows) {
+        child=CreateWindowExW(WS_EX_TRANSPARENT,L"STATIC",L"",WS_CHILD|WS_VISIBLE|WS_DISABLED,0,0,width,height,
+            parent,nullptr,GetModuleHandleW(nullptr),nullptr);
+        if(!child) throw_last_error();
+        auto create=[&](D3D_DRIVER_TYPE type) {
+            return D3D11CreateDevice(nullptr,type,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,
+                device.put(),nullptr,context.put());
+        };
+        if(FAILED(create(D3D_DRIVER_TYPE_HARDWARE))) check_hresult(create(D3D_DRIVER_TYPE_WARP));
+        com_ptr<IDXGIAdapter> adapter;
+        check_hresult(device.as<IDXGIDevice>()->GetAdapter(adapter.put()));
+        com_ptr<IDXGIFactory2> factory;
+        check_hresult(adapter->GetParent(IID_PPV_ARGS(factory.put())));
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width=width; desc.Height=height; desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount=2; desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        check_hresult(factory->CreateSwapChainForHwnd(device.get(),child,&desc,nullptr,nullptr,chain.put()));
+        image.resize(static_cast<size_t>(width)*rows);
+        for(size_t i=0;i<image.size();i++) image[i]=content[i*3]|(static_cast<unsigned int>(content[i*3+1])<<8)|
+            (static_cast<unsigned int>(content[i*3+2])<<16)|0xff000000u;
+    }
+    void show(int row,int serial) {
+        if(row<0 || static_cast<size_t>(row+height)*width>image.size()) throw_hresult(E_INVALIDARG);
+        com_ptr<ID3D11Texture2D> back;
+        check_hresult(chain->GetBuffer(0,IID_PPV_ARGS(back.put())));
+        context->UpdateSubresource(back.get(),0,nullptr,image.data()+static_cast<size_t>(row)*width,width*4,0);
+        int w=marker.right-marker.left;
+        for(size_t i=0;i<digits.size();i++) {
+            int bit=static_cast<int>(i%w)/16;
+            digits[i]=(bit==1 || (bit>=2 && (serial&(1<<(bit-2))))) ? 0xffffffffu : 0xff000000u;
+        }
+        D3D11_BOX box{static_cast<UINT>(marker.left),static_cast<UINT>(marker.top),0,static_cast<UINT>(marker.right),static_cast<UINT>(marker.bottom),1};
+        context->UpdateSubresource(back.get(),0,&box,digits.data(),w*4,0);
+        // The entire page and its serial are queued to the same back buffer before
+        // a single vsync-aligned flip. No GDI drawing or subregion presents occur.
+        check_hresult(chain->Present(1,0));
+    }
+};
+}
+extern "C" __declspec(dllexport) HRESULT WINAPI OpenFlipDocument(HWND parent,int w,int h,RECT marker,
+        const unsigned char* content,int bytes,void** handle) noexcept {
+    try {
+        if(!handle || !IsWindow(parent) || !content || w<=0 || h<=0 || bytes/(3*w)<h) return E_INVALIDARG;
+        auto obj=std::make_unique<FlipDocument>(w,h,marker);
+        obj->open(parent,content,bytes/(3*w)); *handle=obj.release(); return S_OK;
+    } catch(...) {return to_hresult();}
+}
+extern "C" __declspec(dllexport) HRESULT WINAPI ShowFlipDocument(FlipDocument* obj,int row,int serial) noexcept {
+    try {obj->show(row,serial);return S_OK;} catch(...) {return to_hresult();}
+}
+extern "C" __declspec(dllexport) void WINAPI CloseFlipDocument(FlipDocument* obj) noexcept {delete obj;}

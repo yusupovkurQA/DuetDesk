@@ -17,7 +17,7 @@ on:
         description: High resolution motion or keyboard and mouse regression
         required: false
         type: choice
-        options: [legacy, motion, input, source, quick, quickinput, scroll60, integrity, trace, idleclick, hint]
+        options: [legacy, motion, input, source, quick, quickinput, scroll60, integrity, trace, atomic, idleclick, hint]
         default: legacy
 permissions:
   contents: read
@@ -97,7 +97,7 @@ jobs:
           $app = (Get-ChildItem -LiteralPath $dir -Filter 'DuetDesk.exe' -Recurse | Select-Object -First 1).FullName
           if (!$app) { throw 'Missing candidate executable.' }
           $options = @{}
-          if ($env:WORKLOAD -in 'motion','input','source','quick','quickinput','scroll60','integrity','trace','idleclick','hint') { $options.Workload = $env:WORKLOAD }
+          if ($env:WORKLOAD -in 'motion','input','source','quick','quickinput','scroll60','integrity','trace','atomic','idleclick','hint') { $options.Workload = $env:WORKLOAD }
           if ($is18) {
             $options.MiddleMsi = Fetch 'v1.7.0' '2CF86051B51727484E32CE08075A91B3F718849616380F8EF727FF9177C0659A'
           } elseif ($env:RELEASE -ne 'v1.6.0' -and $options.Workload) {
