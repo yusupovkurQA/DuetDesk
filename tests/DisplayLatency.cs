@@ -275,6 +275,7 @@ internal static class DisplayLatency
         int centerState,footerState;
         internal long[] Times;
         internal Scene Mode;
+        internal Action<int,int> GridAudit;
         [DllImport("gdi32.dll")] static extern bool GdiFlush();
         [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int x1,int y1,int x2,int y2);
         [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr handle);
@@ -328,6 +329,16 @@ internal static class DisplayLatency
             int frame=MarkerInCanvas(pixels,size,Marker(source),ref centerState);
             int footer=Mode==Scene.Editing ? MarkerInCanvas(pixels,size,Footer(source),ref footerState) : frame;
             if(frame<1 || frame>=Times.Length || footer!=frame) return;
+            if(GridAudit!=null && size==source) {
+                int wrong=0;
+                for(int y=DocumentRow/2;y<size.Height;y+=DocumentRow) for(int side=0;side<2;side++) {
+                    int x=side==0 ? 40 : size.Width-40;
+                    var expected=Colors[RowColor(y/DocumentRow+frame,side!=0)];
+                    var pixel=Color.FromArgb(Marshal.ReadInt32(pixels,(y*size.Width+x)*4));
+                    if(Math.Abs(pixel.R-expected.R)>=48 || Math.Abs(pixel.G-expected.G)>=48 || Math.Abs(pixel.B-expected.B)>=48) wrong++;
+                }
+                GridAudit(frame,wrong);
+            }
             Interlocked.CompareExchange(ref Times[frame],completed,0);
         }
         public void Dispose() { hook.Dispose(); DeleteObject(update); }
@@ -779,11 +790,54 @@ internal static class DisplayLatency
         }
     }
 
+    sealed class SourceScrollAudit : IDisposable
+    {
+        int closed;
+        readonly Thread worker;
+        Exception error;
+        internal SourceScrollAudit(Rectangle bounds,Source source,byte[] content,string pass,string mode,int count)
+        {
+            worker=new Thread(delegate() {
+                try {
+                    using(var observer=new Observer(bounds,bounds.Size,true,4))
+                    using(var timer=new Deadline()) {
+                        long last=0;
+                        int frames=0,bad=0;
+                        while(Volatile.Read(ref closed)==0) {
+                            bool coherent; int serial=observer.Frame(Scene.Scroll,out coherent);
+                            if(observer.Timestamp!=last && serial>=1 && serial<=count && source.Received[serial]>0) {
+                                last=observer.Timestamp;
+                                int different,strong,cells; long sum;
+                                observer.CheckFullScroll(content,serial,out different,out strong,out cells,out sum);
+                                frames++; if(cells!=0) {
+                                    bad++;
+                                    if(bad<=2) observer.SaveScrollEvidence(content,serial,pass,"source-"+mode,bad);
+                                }
+                                Console.WriteLine("INTEGRITY SOURCE pass={0} mode={1} serial={2} different_pixels={3} wrong_grid_cells={4}",
+                                    pass,mode,serial,different,cells);
+                            }
+                            timer.Until(Now+Ticks(2));
+                        }
+                        Console.WriteLine("INTEGRITY SOURCE-TOTAL pass={0} mode={1} frames={2} wrong={3}",pass,mode,frames,bad);
+                    }
+                } catch(Exception e) { error=e; }
+            }){IsBackground=true};
+            worker.Start();
+        }
+        public void Dispose()
+        {
+            Volatile.Write(ref closed,1);
+            if(!worker.Join(4000)) throw new TimeoutException("Source grid audit did not finish.");
+            if(error!=null) throw new IOException("Source grid audit failed.",error);
+        }
+    }
+
     static void Measure(Source source, Form view, Observer observer, PaintedFrames probe, Relay relay, Scene scene, Version version, string pass, Rectangle bounds,int rate=30)
     {
         string mode=scene.ToString().ToLowerInvariant()+(rate==60 ? "60" : "");
         Calibrate(source,observer,scene);
-        bool auditScroll=Environment.GetEnvironmentVariable("DUET_QA_SCENES")=="integrity";
+        string work=Environment.GetEnvironmentVariable("DUET_QA_SCENES");
+        bool auditScroll=work=="integrity" || work=="trace";
         byte[] reference=auditScroll ? (byte[])source.Invoke(new Func<byte[]>(source.ReferenceDocument)) : null;
         int auditFrames=0,auditExact=0,auditWrongCells=0,auditStrong=0,auditSerialRegressions=0,auditLatest=0;
         long auditStamp=0;
@@ -810,7 +864,12 @@ internal static class DisplayLatency
         }
         bool verifyPaint=keys && probe!=null;
         bool trackPaint=probe!=null && (keys || Environment.GetEnvironmentVariable("DUET_QA_HIGH_RESOLUTION")=="1");
-        if(trackPaint) view.Invoke(new MethodInvoker(delegate { probe.Begin(scene,painted); }));
+        if(trackPaint) view.Invoke(new MethodInvoker(delegate {
+            probe.Begin(scene,painted);
+            if(work=="trace") probe.GridAudit=(serial,wrong)=>Console.WriteLine("INTEGRITY CANVAS pass={0} mode={1} serial={2} wrong_grid_cells={3}",
+                pass,mode,serial,wrong);
+        }));
+        var sourceAudit=work=="trace" ? new SourceScrollAudit(bounds,source,reference,pass,mode,count) : null;
         long bytes=Interlocked.Read(ref relay.VideoBytes), origin=Now;
         Exception driverFailure=null;
         var sender=new Thread(delegate() {
@@ -894,7 +953,8 @@ internal static class DisplayLatency
             }
         } finally {
             Volatile.Write(ref stop,1); sender.Join(2000);
-            if(trackPaint) view.Invoke(new MethodInvoker(delegate { probe.Times=null; }));
+            if(trackPaint) view.Invoke(new MethodInvoker(delegate { probe.Times=null; probe.GridAudit=null; }));
+            if(sourceAudit!=null) sourceAudit.Dispose();
         }
         long scenarioBytes=Interlocked.Read(ref relay.VideoBytes)-bytes;
         if(auditScroll) {
@@ -1029,12 +1089,12 @@ internal static class DisplayLatency
                         if(view==null) Thread.Sleep(10);
                     }
                     using(var sidecar=externalAudio ? new Sidecar(relay,cert,pin,audio,log) : null)
-                    using(var observer=new Observer(secondary,primary.Size,true,workload=="integrity" ? 4 : 0)) {
+                    using(var observer=new Observer(secondary,primary.Size,true,(workload=="integrity" || workload=="trace") ? 4 : 0)) {
                         PaintedFrames probe=(PaintedFrames)view.Invoke(new Func<PaintedFrames>(()=>
                             a.GetName().Version>=new Version(1,2) ? new PaintedFrames(view,primary.Size) : null));
                         try {
                             bool v18=Environment.GetEnvironmentVariable("DUET_QA_SERIES")=="1.8";
-                            var scenes=workload=="integrity" ? new[]{Scene.Scroll,Scene.Scroll} :
+                            var scenes=(workload=="integrity" || workload=="trace") ? new[]{Scene.Scroll,Scene.Scroll} :
                                 workload=="quick" ? new[]{Scene.Scroll,Scene.Scroll,Scene.Redraw} :
                                 workload=="scroll60" ? new[]{Scene.Scroll} :
                                 workload=="motion" && v18 ? new[]{Scene.Scroll,Scene.Scroll,Scene.Stress,Scene.Redraw} :
