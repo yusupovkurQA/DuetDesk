@@ -624,7 +624,7 @@ internal static class DisplayLatency
             if(primary.Size!=dest.Size) return "NA"; // no interpolation on unequal viewports
             string prefix=null;
             string folder=Environment.GetEnvironmentVariable("DUET_QA_SCREENSHOTS");
-            if(folder!=null && (pass=="ABCDEF-C" || pass=="ABCDEF-E" || pass=="ABCDEF-F")) {
+            if(folder!=null && (pass=="ABCDEF-C" || pass=="ABCDEF-E" || pass=="ABCDEF-F" || pass=="CE-C" || pass=="CE-E")) {
                 Directory.CreateDirectory(folder);
                 prefix=Path.Combine(folder,version+"-"+pass+"-"+mode);
             }
