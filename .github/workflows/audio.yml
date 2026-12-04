@@ -21,13 +21,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify the Windows audio device and released payload
+      - name: Verify and extract the published installer
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ inputs.tag }}
         run: |
-          $options = @{}
           if ($env:RELEASE) {
             if ($env:RELEASE -notmatch '^v\d+\.\d+\.\d+$') { throw 'Invalid release tag' }
             gh release download $env:RELEASE --repo $env:GITHUB_REPOSITORY --dir $env:RUNNER_TEMP --pattern 'DuetDesk-Setup-x64.msi' --pattern 'SHA256SUMS.txt'
@@ -40,9 +39,15 @@ jobs:
             if ($proc.ExitCode) {throw 'MSI extraction failed'}
             $exe = Get-ChildItem $dir -Filter 'DuetDesk.exe' -Recurse | Select-Object -First 1
             if (!$exe -or $exe.VersionInfo.FileVersion -ne ($env:RELEASE.Substring(1) + '.0')) {throw 'Wrong executable version'}
-            $options.CurrentExe = $exe.FullName
+            "DUET_AUDIO_EXE=$($exe.FullName)" >> $env:GITHUB_ENV
           }
+      - name: Check the virtual microphone and duplex TLS session
+        shell: pwsh
+        run: |
+          $options = @{}
+          if ($env:DUET_AUDIO_EXE) { $options.CurrentExe = $env:DUET_AUDIO_EXE }
           ./tests/Test-AudioDevices.ps1 @options
-          if ($options.CurrentExe) {
-            ./tests/Test-LoopbackEndpoint.ps1 -CurrentExe $options.CurrentExe
-          }
+      - name: Check stereo loopback on a separate playback device
+        if: ${{ !cancelled() && env.DUET_AUDIO_EXE != '' }}
+        shell: pwsh
+        run: ./tests/Test-LoopbackEndpoint.ps1 -CurrentExe $env:DUET_AUDIO_EXE

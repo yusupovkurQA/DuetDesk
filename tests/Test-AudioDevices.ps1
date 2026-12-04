@@ -8,6 +8,18 @@ if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows'
 $work=Join-Path $env:RUNNER_TEMP ('duet-audio-'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($work)
 $compiler=Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$reference=Join-Path $env:RUNNER_TEMP 'DuetAudioReference'
+[void][IO.Directory]::CreateDirectory($reference)
+$nupkg=Join-Path $work 'naudio.zip'
+Invoke-WebRequest -UseBasicParsing 'https://api.nuget.org/v3-flatcontainer/naudio/1.10.0/naudio.1.10.0.nupkg' -OutFile $nupkg
+if ((Get-FileHash $nupkg).Hash -ne 'E4A80EED41DAD794695F9C114432DE4667D20BDFA80825AA94D159708CF29217') {
+    throw 'Unexpected reference audio library.'
+}
+Expand-Archive -LiteralPath $nupkg -DestinationPath (Join-Path $work 'naudio')
+$library=Join-Path $reference 'NAudio.dll'
+Copy-Item -LiteralPath (Join-Path $work 'naudio\lib\net35\NAudio.dll') -Destination $library -Force
+& $compiler /nologo /target:library /platform:x64 /optimize+ "/r:$library" ("/out:"+(Join-Path $reference 'AudioReference.dll')) "$PSScriptRoot\AudioReference.cs"
+if($LASTEXITCODE){throw 'Independent WASAPI client did not compile.'}
 $test=Join-Path $work 'AudioEndpointChecks.exe'
 & $compiler /nologo /target:exe /platform:x64 /optimize+ /r:System.Windows.Forms.dll "/out:$test" "$PSScriptRoot\AudioEndpointChecks.cs"
 if($LASTEXITCODE){throw 'Audio endpoint fixture failed to compile.'}
@@ -45,6 +57,9 @@ $tool=Get-ChildItem $devExtract -Recurse -Filter deviceinstaller64.exe | Select-
 Push-Location -LiteralPath $inf.DirectoryName
 try { & $tool.FullName install $inf.Name VBAudioVACWDM; if($LASTEXITCODE -notin 0,1){throw "PnP registration returned $LASTEXITCODE"} }
 finally { Pop-Location }
+Restart-Service Audiosrv -Force
+Get-Service AudioEndpointBuilder,Audiosrv | Select-Object Name,Status | Format-Table | Out-Host
+Get-PnpDevice -Class Media,AudioEndpoint -PresentOnly | Select-Object Class,FriendlyName,Status,Problem | Format-Table | Out-Host
 if ($CurrentExe) { & $test devices (Get-Item $CurrentExe).FullName }
 else { & $test devices }
 if($LASTEXITCODE){throw 'Audio endpoint signal verification failed.'}
