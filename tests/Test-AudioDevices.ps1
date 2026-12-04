@@ -23,11 +23,28 @@ if ((Get-FileHash $zip).Hash -ne 'BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435
 }
 $driver=Join-Path $work 'manufacturer'
 Expand-Archive -LiteralPath $zip -DestinationPath $driver
-$setup=Get-ChildItem $driver -Recurse -Filter 'VBCABLE_Setup_x64.exe' | Select-Object -First 1
-$signature=Get-AuthenticodeSignature -LiteralPath $setup.FullName
-if ($signature.Status -ne 'Valid') {throw "Invalid manufacturer setup signature: $($signature.Status)"}
-& $test setup $setup.FullName
-if($LASTEXITCODE){throw 'The vendor setup did not create an audio endpoint on the disposable VM.'}
+$inf=Get-ChildItem $driver -Recurse -Filter 'vbMmeCable64_win10.inf' | Select-Object -First 1
+$signature=Get-AuthenticodeSignature -LiteralPath (Join-Path $inf.DirectoryName 'vbaudio_cable64_win10.cat')
+if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike '*Microsoft Windows Hardware Compatibility Publisher*') {
+    throw "Invalid manufacturer driver catalog: $($signature.Status)"
+}
+# The signed vendor GUI paints its own buttons. Register this exact root-enumerated
+# test device on the disposable machine using the same PnP utility as display QA.
+$devZip=Join-Path $work 'usbmmidd_v2.zip'
+Invoke-WebRequest -UseBasicParsing 'https://www.amyuni.com/downloads/usbmmidd_v2.zip' -OutFile $devZip
+if ((Get-FileHash $devZip).Hash -ne '629B51E9944762BAE73948171C65D09A79595CF4C771A82EBC003FBBA5B24F51') {
+    throw 'Unexpected PnP tool package.'
+}
+$devExtract=Join-Path $work 'pnputil-fixture'
+Expand-Archive -LiteralPath $devZip -DestinationPath $devExtract
+$tool=Get-ChildItem $devExtract -Recurse -Filter deviceinstaller64.exe | Select-Object -First 1
+Push-Location -LiteralPath $inf.DirectoryName
+try { & $tool.FullName install $inf.Name VBAudioVACWDM; if($LASTEXITCODE -notin 0,1){throw "PnP registration returned $LASTEXITCODE"} }
+finally { Pop-Location }
 if ($CurrentExe) { & $test devices (Get-Item $CurrentExe).FullName }
 else { & $test devices }
 if($LASTEXITCODE){throw 'Audio endpoint signal verification failed.'}
+if ($CurrentExe) {
+    & (Join-Path $PSScriptRoot 'Test-AudioSession.ps1') -CurrentExe $CurrentExe
+    & (Join-Path $PSScriptRoot 'Test-AudioSession.ps1') -CurrentExe $CurrentExe -Cable
+}

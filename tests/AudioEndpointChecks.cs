@@ -95,7 +95,7 @@ internal static class AudioEndpointChecks
         public Header State{get{return (Header)Marshal.PtrToStructure(HeaderPtr,typeof(Header));}}
         public void Dispose(){Marshal.FreeHGlobal(HeaderPtr);Marshal.FreeHGlobal(Data);}
     }
-    sealed class Recording : IDisposable
+    internal sealed class Recording : IDisposable
     {
         IntPtr handle;
         List<Block> blocks=new List<Block>();
@@ -133,7 +133,7 @@ internal static class AudioEndpointChecks
         }
     }
     static Format WaveFormat(){return new Format{Tag=1,Channels=Channels,Rate=Rate,BytesPerSecond=Rate*4,Align=4,Bits=16};}
-    sealed class Source : IDisposable
+    internal sealed class Source : IDisposable
     {
         IntPtr handle;Block b;
         public Source(int left,int right){
@@ -148,46 +148,6 @@ internal static class AudioEndpointChecks
         public void Dispose(){if(handle==IntPtr.Zero)return;waveOutReset(handle);if(b!=null){waveOutUnprepareHeader(handle,b.HeaderPtr,HSize);b.Dispose();}waveOutClose(handle);handle=IntPtr.Zero;}
     }
 
-    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback,IntPtr arg);
-    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr root,EnumWindowsProc callback,IntPtr arg);
-    delegate bool EnumWindowsProc(IntPtr w,IntPtr arg);
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w,out uint id);
-    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr w,StringBuilder text,int n);
-    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr w,StringBuilder text,int n);
-    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool PostMessage(IntPtr w,int msg,IntPtr wp,IntPtr lp);
-    static void Install(string setup){
-        if(Cable(true)>=0 && Cable(false)>=0)return;
-        var opts=new ProcessStartInfo(setup){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(setup)};
-        using(var p=Process.Start(opts)){
-            bool clicked=false;var clock=Stopwatch.StartNew();var titles=new HashSet<string>();
-            while(clock.ElapsedMilliseconds<75000){
-                EnumWindows(delegate(IntPtr w,IntPtr arg){
-                    uint pid;GetWindowThreadProcessId(w,out pid);if(pid!=p.Id)return true;
-                    var title=new StringBuilder(160);GetWindowText(w,title,title.Capacity);
-                    if(title.Length>0)titles.Add(title.ToString());
-                    EnumChildWindows(w,delegate(IntPtr child,IntPtr a){
-                        var name=new StringBuilder(160);var cls=new StringBuilder(64);
-                        GetWindowText(child,name,name.Capacity);GetClassName(child,cls,cls.Capacity);
-                        string label=name.ToString().Replace("&","");
-                        if(label.Length>0)titles.Add(label);
-                        if(String.Equals(cls.ToString(),"Button",StringComparison.OrdinalIgnoreCase)){
-                            if(!clicked && label.Equals("Install Driver",StringComparison.OrdinalIgnoreCase)){
-                                clicked=true;PostMessage(child,0xF5,IntPtr.Zero,IntPtr.Zero);
-                            }else if(clicked && label.Equals("OK",StringComparison.OrdinalIgnoreCase)){
-                                PostMessage(child,0xF5,IntPtr.Zero,IntPtr.Zero);
-                            }
-                        }
-                        return true;
-                    },IntPtr.Zero);
-                    return true;
-                },IntPtr.Zero);
-                if(Cable(true)>=0 && Cable(false)>=0){Console.WriteLine("SIGNED VENDOR DEVICE READY");return;}
-                Thread.Sleep(200);
-            }
-            Console.WriteLine("Vendor window: "+String.Join(" | ",titles));Cable(true,true);Cable(false,true);
-            throw new Exception("Manufacturer setup did not expose both cable endpoints; clicked="+clicked);
-        }
-    }
     static object Call(Type t,object instance,string op,params object[] args){return t.GetMethod(op,Methods).Invoke(instance,args);}
     static void NativeWrite(Type t,bool mic,int left,int right){
         using(var record=new Recording()){
@@ -208,7 +168,7 @@ internal static class AudioEndpointChecks
         try {
             Check(Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")=="github-hosted" && Environment.GetEnvironmentVariable("RUNNER_OS")=="Windows"
                 && Environment.GetEnvironmentVariable("GITHUB_ACTIONS")=="true","Real audio test restricted to disposable VM");
-            if(args[0]=="setup"){Install(Path.GetFullPath(args[1]));return 0;}
+            var deadline=Stopwatch.StartNew(); while((Cable(true)<0 || Cable(false)<0) && deadline.ElapsedMilliseconds<20000)Thread.Sleep(200);
             Cable(true,true);Cable(false,true);
             using(var record=new Recording())using(var generator=new Source(700,1100))
                 Check(record.WaitTone(700,1100,5000),"Independent reference loop failed");
