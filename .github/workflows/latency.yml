@@ -9,6 +9,10 @@ on:
       sha256:
         description: Expected candidate MSI SHA256
         required: true
+      clicks:
+        description: Measure press-release-to-button-response only
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -23,6 +27,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          CLICKS: ${{ inputs.clicks }}
           RELEASE: ${{ inputs.candidate }}
           EXPECTED: ${{ inputs.sha256 }}
         run: |
@@ -46,7 +51,9 @@ jobs:
           if (!$app) { throw 'Missing candidate executable.' }
           $display = Start-Process -FilePath $app -ArgumentList '--prepare-display' -WindowStyle Hidden -PassThru
           if (!$display.WaitForExit(70000) -or $display.ExitCode) { throw 'Setup of second disposable display failed.' }
-          ./tests/Test-DisplayLatency.ps1 -PreviousMsi $old -CurrentExe $app -DuplexComparison
+          $options = @{}
+          if ($env:CLICKS -eq 'true') { $options.ClicksOnly = $true }
+          ./tests/Test-DisplayLatency.ps1 -PreviousMsi $old -CurrentExe $app -DuplexComparison @options
       - name: Preserve per-event and per-run measurements
         if: always()
         uses: actions/upload-artifact@v4

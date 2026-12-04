@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$PreviousMsi,
     [Parameter(Mandatory=$true)][string]$CurrentExe,
-    [switch]$DuplexComparison
+    [switch]$DuplexComparison,
+    [switch]$ClicksOnly
 )
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
@@ -33,7 +34,8 @@ foreach ($order in $orders) {
         $app = if ($slot -eq 'A') { $oldExe.FullName } else { $current.FullName }
         $pass = "$order-$slot"
         $arguments = @($app,$pass)
-        if ($slot -eq 'C') { $arguments += '--duplex' }
+        if ($ClicksOnly) { $arguments += $(if ($slot -eq 'C') {'--duplex-click'} else {'--click'}) }
+        elseif ($slot -eq 'C') { $arguments += '--duplex' }
         & $test @arguments | ForEach-Object {
             if ($_.StartsWith('PIXEL SAMPLE ')) {
                 if ($_ -notmatch 'version=(\S+) pass=(\S+) mode=(\S+) elapsed_ms=([0-9.]+)$') { throw 'Malformed pixel sample.' }
@@ -49,10 +51,11 @@ foreach ($order in $orders) {
         if ($LASTEXITCODE) { throw "Screen-to-screen latency benchmark failed in pass $order for $app." }
     }
 }
-$expected = if ($DuplexComparison) {36} else {16}
+$nModes = if ($ClicksOnly) {1} else {4}
+$expected = $nModes * $(if ($DuplexComparison) {9} else {4})
 if ($cases.Count -ne $expected) { throw "Expected $expected latency observations, found $($cases.Count)." }
 foreach ($case in $cases) {
-    if ($case.mode -in 'typing','editing' -and [version]$case.version -ge [version]'1.2' -and
+    if ($case.mode -in 'typing','editing','click' -and [version]$case.version -ge [version]'1.2' -and
         ($case.changes -ne $case.window_paint_samples -or $case.changes -ne $case.observed)) {
         throw "Missing window/screen samples for $($case.version) $($case.pass) $($case.mode)."
     }

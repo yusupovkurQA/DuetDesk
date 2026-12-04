@@ -26,7 +26,7 @@ internal static class DisplayLatency
     const BindingFlags Instance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
     const BindingFlags Static = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
     const int Changes = 100, Calibration = 244, DocumentRow = 28;
-    enum Scene { Typing, Editing, Scroll, Stress }
+    enum Scene { Typing, Editing, Scroll, Stress, Click }
     static bool IsKey(Scene scene) { return scene==Scene.Typing || scene==Scene.Editing; }
     static long Now { get { return Stopwatch.GetTimestamp(); } }
     static double Ms(long ticks) { return ticks * 1000.0 / Stopwatch.Frequency; }
@@ -359,7 +359,8 @@ internal static class DisplayLatency
                 typed += "x";
                 Invalidate(EditArea);
                 if(scene==Scene.Editing) Invalidate(Footer(ClientSize));
-            } else Invalidate();
+            } else if (scene==Scene.Click) Invalidate(Marker(ClientSize));
+            else Invalidate();
             Update();
             Interlocked.Exchange(ref Drawn[step],Now);
         }
@@ -371,6 +372,12 @@ internal static class DisplayLatency
                 Change(typed.Length + 1);
                 e.Handled = true;
             }
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if(scene==Scene.Click && e.Button==MouseButtons.Left && Marker(ClientSize).Contains(e.Location))
+                Change(sequence==Calibration ? 1 : sequence+1);
         }
         protected override void OnMouseWheel(MouseEventArgs e)
         {
@@ -390,6 +397,8 @@ internal static class DisplayLatency
                 e.Graphics.FillRectangle(Brushes.White, EditArea);
                 e.Graphics.DrawString(typed + "|",font,Brushes.Black,r.X,r.Y-24);
             }
+            if(scene==Scene.Click)
+                ControlPaint.DrawButton(e.Graphics,Rectangle.Inflate(r,4,4),ButtonState.Normal);
             DrawMarker(e.Graphics,r);
             if(scene==Scene.Editing) DrawMarker(e.Graphics,Footer(ClientSize));
         }
@@ -552,6 +561,15 @@ internal static class DisplayLatency
             var down=Message.Create(view.Handle,0x100,(IntPtr)(int)Keys.X,(IntPtr)1);
             var up=Message.Create(view.Handle,0x101,(IntPtr)(int)Keys.X,(IntPtr)1);
             if(!view.PreProcessMessage(ref down) || !view.PreProcessMessage(ref up)) throw new IOException("Viewer did not route the test key.");
+        } else if(scene==Scene.Click) {
+            var viewport=(Rectangle)view.GetType().GetProperty("ImageBounds",Instance).GetValue(view,null);
+            int x=bounds.Width/2, y=ProbeY(bounds.Height);
+            if(WindowFromPoint(new Point(bounds.Left+x,bounds.Top+y))!=sourceHandle)
+                throw new InvalidOperationException("Click target is outside the fixture.");
+            var click=new MouseEventArgs(MouseButtons.Left,1,viewport.Left+Coordinate(x,bounds.Width,viewport.Width),
+                viewport.Top+Coordinate(y,bounds.Height,viewport.Height),0);
+            view.GetType().GetMethod("OnMouseDown",Instance).Invoke(view,new object[]{click});
+            view.GetType().GetMethod("OnMouseUp",Instance).Invoke(view,new object[]{click});
         } else {
             var sourceTarget=new Point(bounds.Left+bounds.Width/4,bounds.Top+bounds.Height/2);
             if(WindowFromPoint(sourceTarget)!=sourceHandle) throw new InvalidOperationException("Wheel target is outside the fixture.");
@@ -565,7 +583,7 @@ internal static class DisplayLatency
     static void Measure(Source source, Form view, Observer observer, PaintedFrames probe, Relay relay, Scene scene, Version version, string pass, Rectangle bounds)
     {
         Calibrate(source,observer,scene);
-        bool keys=IsKey(scene);
+        bool keys=IsKey(scene) || scene==Scene.Click;
         int count=keys ? 32 : Changes;
         long[] issued=new long[count+1], painted=new long[count+1], sampledAt=new long[count+1];
         var lat=new List<double>(); var upstream=new List<double>(); var downstream=new List<double>();
@@ -699,7 +717,7 @@ internal static class DisplayLatency
     static string PercentileOrNA(List<double> values,double q)
     { return values.Count==0 ? "NA" : P(values,q).ToString("F1",CultureInfo.InvariantCulture); }
 
-    static void Compare(string hostPath,string viewerPath,string pass,bool duplex)
+    static void Compare(string hostPath,string viewerPath,string pass,bool duplex,bool clicksOnly)
     {
         var screens=Screen.AllScreens.OrderByDescending(s=>s.Primary).ToArray();
         if(screens.Length!=2 || screens[0].Bounds.IntersectsWith(screens[1].Bounds)) throw new Exception("Need two extended displays.");
@@ -747,7 +765,7 @@ internal static class DisplayLatency
                         PaintedFrames probe=(PaintedFrames)view.Invoke(new Func<PaintedFrames>(()=>
                             a.GetName().Version>=new Version(1,2) ? new PaintedFrames(view,primary.Size) : null));
                         try {
-                            var scenes=mixed ? new[]{Scene.Editing,Scene.Scroll} : new[]{Scene.Typing,Scene.Editing,Scene.Scroll,Scene.Stress};
+                            var scenes=clicksOnly ? new[]{Scene.Click} : mixed ? new[]{Scene.Editing,Scene.Scroll} : new[]{Scene.Typing,Scene.Editing,Scene.Scroll,Scene.Stress};
                             if(audio!=null) audio.Wait();
                             foreach(var scene in scenes) {
                                 int stereo=audio!=null ? Volatile.Read(ref audio.Received[0]) : 0;
@@ -785,8 +803,9 @@ internal static class DisplayLatency
                 Environment.GetEnvironmentVariable("RUNNER_OS")!="Windows" || !Environment.UserInteractive)
                 throw new InvalidOperationException("Run the two-output test on the disposable Windows runner.");
             if(args.Length<2 || args.Length>3) throw new ArgumentException("Expected host EXE, pass identifier and optional distinct viewer EXE.");
-            bool duplex=args.Length==3 && args[2]=="--duplex";
-            Compare(args[0],args.Length==3 && !duplex ? args[2] : args[0],args[1],duplex);
+            bool clicks=args.Length==3 && (args[2]=="--click" || args[2]=="--duplex-click");
+            bool duplex=args.Length==3 && (args[2]=="--duplex" || args[2]=="--duplex-click");
+            Compare(args[0],args.Length==3 && !duplex && !clicks ? args[2] : args[0],args[1],duplex,clicks);
             return 0;
         } catch(Exception e) { Console.Error.WriteLine(e); return 1; }
     }
