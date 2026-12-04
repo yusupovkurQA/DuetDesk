@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$PreviousMsi,
-    [Parameter(Mandatory=$true)][string]$CurrentExe
+    [Parameter(Mandatory=$true)][string]$CurrentExe,
+    [switch]$DuplexComparison
 )
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
@@ -23,13 +24,21 @@ $previousVersion = [version]$oldExe.VersionInfo.FileVersion
 $currentVersion = [version]$current.VersionInfo.FileVersion
 if ($previousVersion -ge $currentVersion) { throw "Expected an older baseline, found $previousVersion and $currentVersion." }
 $cases = @()
+$samples = @()
 # Counterbalance first-run effects. Each slot starts a fresh process, with each release's
 # managed and optional native payload loaded from its own application directory.
-foreach ($order in @('AB','BA')) {
+$orders = if ($DuplexComparison) { @('ABC','BCA','CAB') } else { @('AB','BA') }
+foreach ($order in $orders) {
     foreach ($slot in $order.ToCharArray()) {
         $app = if ($slot -eq 'A') { $oldExe.FullName } else { $current.FullName }
-        & $test $app $order | ForEach-Object {
-            Write-Host $_
+        $pass = "$order-$slot"
+        $choice = if ($slot -eq 'C') { @('--duplex') } else { @() }
+        & $test $app $pass @choice | ForEach-Object {
+            if ($_.StartsWith('PIXEL SAMPLE ')) {
+                if ($_ -notmatch 'version=(\S+) pass=(\S+) mode=(\S+) elapsed_ms=([0-9.]+)$') { throw 'Malformed pixel sample.' }
+                $samples += [pscustomobject]@{Version=$matches[1]; Pass=$matches[2]; Configuration=$slot; Mode=$matches[3];
+                    Ms=[double]::Parse($matches[4],[Globalization.CultureInfo]::InvariantCulture)}
+            } else { Write-Host $_ }
             if ($_.StartsWith('DISPLAY LATENCY ')) {
                 $fields = [ordered]@{}
                 foreach ($match in [regex]::Matches($_, '(\w+)=([^ ]+)')) { $fields[$match.Groups[1].Value] = $match.Groups[2].Value }
@@ -39,7 +48,8 @@ foreach ($order in @('AB','BA')) {
         if ($LASTEXITCODE) { throw "Screen-to-screen latency benchmark failed in pass $order for $app." }
     }
 }
-if ($cases.Count -ne 16) { throw "Expected all 16 latency observations, found $($cases.Count)." }
+$expected = if ($DuplexComparison) {36} else {16}
+if ($cases.Count -ne $expected) { throw "Expected $expected latency observations, found $($cases.Count)." }
 foreach ($case in $cases) {
     if ($case.mode -in 'typing','editing' -and [version]$case.version -ge [version]'1.2' -and
         ($case.changes -ne $case.window_paint_samples -or $case.changes -ne $case.observed)) {
@@ -49,7 +59,16 @@ foreach ($case in $cases) {
 $csv = Join-Path $env:RUNNER_TEMP 'DuetDesk-display-latency.csv'
 $cases | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding utf8
 Write-Host "Per-pass measurements in $csv"
-if ($previousVersion -ge [version]'1.3') {
+$raw = Join-Path $env:RUNNER_TEMP 'DuetDesk-pixel-samples.csv'
+$samples | Export-Csv -LiteralPath $raw -NoTypeInformation -Encoding utf8
+foreach ($group in ($samples | Group-Object Configuration,Mode)) {
+    $sorted = @($group.Group.Ms | Sort-Object)
+    $first = $group.Group[0]
+    $p50 = $sorted[[math]::Ceiling($sorted.Length*0.50)-1]
+    $p95 = $sorted[[math]::Ceiling($sorted.Length*0.95)-1]
+    Write-Host "POOLED PIXELS configuration=$($first.Configuration) version=$($first.Version) mode=$($first.Mode) n=$($sorted.Length) p50_ms=$p50 p95_ms=$p95"
+}
+if (!$DuplexComparison -and $previousVersion -ge [version]'1.3') {
     & $test $oldExe.FullName mixed_old_host $current.FullName
     if ($LASTEXITCODE) { throw 'Previous host with current viewer failed.' }
     & $test $current.FullName mixed_new_host $oldExe.FullName

@@ -1,0 +1,59 @@
+name: Visible input latency
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Published candidate tag
+        default: v1.6.0
+        required: true
+      sha256:
+        description: Expected candidate MSI SHA256
+        required: true
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare verified 1.5 baseline, candidate and duplex candidate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.candidate }}
+          EXPECTED: ${{ inputs.sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RELEASE -notmatch '^v\d+\.\d+\.\d+$' -or $env:EXPECTED -notmatch '^[a-f0-9]{64}$') { throw 'Invalid release inputs.' }
+          function Fetch([string]$tag,[string]$expected) {
+            $dir = Join-Path $env:RUNNER_TEMP $tag
+            gh release download $tag --repo $env:GITHUB_REPOSITORY --dir $dir --pattern 'DuetDesk-Setup-x64.msi'
+            if ($LASTEXITCODE) { throw "Cannot fetch $tag" }
+            $msi = Join-Path $dir 'DuetDesk-Setup-x64.msi'
+            if ((Get-FileHash $msi).Hash -ne $expected) { throw "Digest mismatch for $tag" }
+            Write-Host "MSI $tag $expected"
+            return $msi
+          }
+          $old = Fetch 'v1.5.0' '91186BC3A4BCE52DEED81D1EDE3AEDE2CB1ECCD21E20F297F678E17A4B89854C'
+          $candidate = Fetch $env:RELEASE $env:EXPECTED
+          $dir = Join-Path $env:RUNNER_TEMP 'current'
+          $install = Start-Process msiexec.exe -ArgumentList "/a `"$candidate`" /qn TARGETDIR=`"$dir`"" -WindowStyle Hidden -PassThru -Wait
+          if ($install.ExitCode) { throw "Extract failed $($install.ExitCode)" }
+          $app = (Get-ChildItem -LiteralPath $dir -Filter 'DuetDesk.exe' -Recurse | Select-Object -First 1).FullName
+          if (!$app) { throw 'Missing candidate executable.' }
+          $display = Start-Process -FilePath $app -ArgumentList '--prepare-display' -WindowStyle Hidden -PassThru
+          if (!$display.WaitForExit(70000) -or $display.ExitCode) { throw 'Setup of second disposable display failed.' }
+          ./tests/Test-DisplayLatency.ps1 -PreviousMsi $old -CurrentExe $app -DuplexComparison
+      - name: Preserve per-event and per-run measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visible-latency
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/DuetDesk-pixel-samples.csv
+            ${{ runner.temp }}/DuetDesk-display-latency.csv

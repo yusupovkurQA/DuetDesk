@@ -7,10 +7,13 @@ using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.Remoting.Messaging;
+using System.Runtime.Remoting.Proxies;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Windows.Forms;
@@ -60,8 +63,9 @@ internal static class DisplayLatency
     sealed class Relay : IDisposable
     {
         readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
-        readonly TcpClient upstream = new TcpClient { NoDelay = true };
-        TcpClient downstream;
+        readonly List<TcpClient> connections = new List<TcpClient>();
+        readonly object downstreamClock = new object();
+        long nextDownstream;
         internal readonly int ClientPort;
         internal long VideoBytes;
         internal Relay(int hostPort)
@@ -70,34 +74,118 @@ internal static class DisplayLatency
             ClientPort = Port(listener);
             new Thread(delegate() {
                 try {
-                    downstream = listener.AcceptTcpClient();
-                    downstream.NoDelay = true;
-                    upstream.Connect(IPAddress.Loopback, hostPort);
-                    var host = upstream.GetStream();
-                    var viewer = downstream.GetStream();
-                    new Thread(delegate() { Copy(viewer,host,false); }) { IsBackground = true }.Start();
-                    Copy(host,viewer,true);
+                    for(int i=0;;i++) {
+                        var peer=listener.AcceptTcpClient();
+                        var server=new TcpClient { NoDelay=true };
+                        peer.NoDelay=true;
+                        lock(connections) { connections.Add(peer); connections.Add(server); }
+                        server.Connect(IPAddress.Loopback,hostPort);
+                        var host=server.GetStream(); var viewer=peer.GetStream();
+                        bool video=i==0;
+                        new Thread(delegate() { Copy(viewer,host,false,video); }) { IsBackground=true }.Start();
+                        new Thread(delegate() { Copy(host,viewer,true,video); }) { IsBackground=true }.Start();
+                    }
                 } catch (SocketException) { } catch (ObjectDisposedException) { }
-            }) { IsBackground = true }.Start();
+            }) { IsBackground=true }.Start();
         }
-        void Copy(Stream from, Stream to, bool limited)
+        void Copy(Stream from, Stream to, bool limited, bool video)
         {
             byte[] buf = new byte[16384];
-            long next = Now;
             try {
                 using(var pacing=limited ? new Deadline() : null)
                 for (int n; (n = from.Read(buf, 0, buf.Length)) > 0;) {
                     if (limited) {
-                        next = Math.Max(next, Now - Stopwatch.Frequency * buf.Length / 3750000L)
-                            + Stopwatch.Frequency * n / 3750000L;
-                        pacing.Until(next);
+                        long slot;
+                        lock(downstreamClock) {
+                            nextDownstream = Math.Max(nextDownstream, Now - Stopwatch.Frequency * buf.Length / 3750000L)
+                                + Stopwatch.Frequency * n / 3750000L;
+                            slot=nextDownstream;
+                        }
+                        pacing.Until(slot);
                     }
                     to.Write(buf,0,n);
-                    if (limited) Interlocked.Add(ref VideoBytes,n);
+                    if (limited && video) Interlocked.Add(ref VideoBytes,n);
                 }
             } catch (IOException) { } catch (ObjectDisposedException) { }
         }
-        public void Dispose() { listener.Stop(); upstream.Close(); if (downstream != null) downstream.Close(); }
+        public void Dispose()
+        {
+            listener.Stop();
+            lock(connections) foreach(var connection in connections) connection.Close();
+        }
+    }
+
+    // Only the two PCs' local waveform endpoints are synthetic. Session negotiation, the
+    // extra socket, TLS, flow control, PCM framing and transport share the normal release code.
+    sealed class AudioLoad
+    {
+        readonly byte[][] pcm = new byte[2][];
+        internal readonly int[] Received = new int[2];
+        internal AudioLoad()
+        {
+            for(int i=0;i<pcm.Length;i++) {
+                pcm[i]=new byte[480*(i==0 ? 2 : 1)*2];
+                new Random(135+i).NextBytes(pcm[i]);
+            }
+        }
+        sealed class Endpoint : RealProxy
+        {
+            readonly AudioLoad load;
+            readonly int channel;
+            readonly bool capture;
+            readonly Deadline pacing;
+            long next;
+            internal Endpoint(Type contract,AudioLoad load,int channel,bool capture) : base(contract)
+            {
+                this.load=load; this.channel=channel; this.capture=capture;
+                if(capture) pacing=new Deadline();
+            }
+            public override IMessage Invoke(IMessage request)
+            {
+                var call=(IMethodCallMessage)request; object result=null;
+                switch(call.MethodName) {
+                    case "Read":
+                        if(!capture) throw new InvalidOperationException();
+                        next=Math.Max(next+Ticks(10),Now);
+                        pacing.Until(next);
+                        result=load.pcm[channel];
+                        break;
+                    case "Write":
+                        var data=(byte[])call.GetArg(0);
+                        var expected=load.pcm[channel];
+                        if(capture || data.Length!=expected.Length || data[0]!=expected[0] || data[data.Length-1]!=expected[data.Length-1])
+                            throw new IOException("Unexpected remote PCM block.");
+                        Interlocked.Increment(ref load.Received[channel]);
+                        break;
+                    case "Dispose":
+                        if(pacing!=null) pacing.Dispose();
+                        break;
+                    default: throw new NotSupportedException(call.MethodName);
+                }
+                return new ReturnMessage(result,null,0,call.LogicalCallContext,call);
+            }
+        }
+        public object Open(Type contract,bool viewer,bool capture,bool microphone)
+        {
+            if(microphone!=(viewer==capture)) throw new IOException("Unexpected audio direction.");
+            return new Endpoint(contract,this,microphone ? 1 : 0,capture).GetTransparentProxy();
+        }
+        internal void Attach(object node,bool viewer)
+        {
+            var property=node.GetType().GetProperty("AudioFactory",Instance);
+            var contract=property.PropertyType.GetGenericArguments().Last();
+            var cap=Expression.Parameter(typeof(bool),"capture");
+            var mic=Expression.Parameter(typeof(bool),"microphone");
+            var open=Expression.Call(Expression.Constant(this),GetType().GetMethod("Open"),
+                Expression.Constant(contract,typeof(Type)),Expression.Constant(viewer),cap,mic);
+            property.SetValue(node,Expression.Lambda(property.PropertyType,Expression.Convert(open,contract),cap,mic).Compile(),null);
+        }
+        internal void Wait()
+        {
+            long end=Now+Ticks(9000);
+            while(Now<end && (Volatile.Read(ref Received[0])<8 || Volatile.Read(ref Received[1])<8)) Thread.Sleep(10);
+            if(Received[0]<8 || Received[1]<8) throw new IOException("Duplex audio load did not reach both receivers.");
+        }
     }
 
     static readonly Color[] Colors = { Color.FromArgb(190,55,45), Color.FromArgb(32,113,190),
@@ -590,6 +678,8 @@ internal static class DisplayLatency
             remotePaint.Add(Ms(painted[i]-sourceDrawn));
             readback.Add(Ms(sampledAt[i]-painted[i]));
         }
+        foreach(double sample in lat) Console.WriteLine("PIXEL SAMPLE version={0} pass={1} mode={2} elapsed_ms={3:F3}",
+            version,pass,scene.ToString().ToLowerInvariant(),sample);
         Console.WriteLine("DISPLAY LATENCY version={0} pass={1} mode={2} link_mbit=30 source={3}x{4} changes={5} observed={6} " +
             "presented_p50_ms={7:F1} presented_p95_ms={8:F1} final_ms={9:F1} source_handler_p50_ms={10:F1} source_handler_p95_ms={11:F1} " +
             "handler_to_pixels_p50_ms={12:F1} handler_to_pixels_p95_ms={13:F1} observer_interval_p95_ms={14:F1} " +
@@ -609,7 +699,7 @@ internal static class DisplayLatency
     static string PercentileOrNA(List<double> values,double q)
     { return values.Count==0 ? "NA" : P(values,q).ToString("F1",CultureInfo.InvariantCulture); }
 
-    static void Compare(string hostPath,string viewerPath,string pass)
+    static void Compare(string hostPath,string viewerPath,string pass,bool duplex)
     {
         var screens=Screen.AllScreens.OrderByDescending(s=>s.Primary).ToArray();
         if(screens.Length!=2 || screens[0].Bounds.IntersectsWith(screens[1].Bounds)) throw new Exception("Need two extended displays.");
@@ -621,7 +711,9 @@ internal static class DisplayLatency
         var a=mixed ? Assembly.LoadFile(Path.GetFullPath(viewerPath)) : hostRelease;
         var h=hostRelease.GetType("DuetDesk.HostEngine",true);
         var v=a.GetType("DuetDesk.ViewerSession",true);
-        var w=a.GetType("DuetDesk.Wire",true);
+        var w=hostRelease.GetType("DuetDesk.Wire",true);
+        var makeCert=w.GetMethod("NewAudioHostCertificate",Static) ?? w.GetMethod("NewHostCertificate",Static) ?? w.GetMethod("NewCertificate",Static);
+        AudioLoad audio=duplex ? new AudioLoad() : null;
         Action<string> log=s=>Console.WriteLine("SESSION "+s);
         Func<Rectangle[]> output=()=>new[]{secondary};
         var freePort=new TcpListener(IPAddress.Loopback,0);
@@ -629,10 +721,13 @@ internal static class DisplayLatency
         using(var desktop=new SourceDesktop(primary))
         using(var host=(IDisposable)Activator.CreateInstance(h,Instance,null,new object[]{log},null))
         using(var viewer=(IDisposable)Activator.CreateInstance(v,Instance,null,new object[]{log,output},null))
-        using(var cert=(X509Certificate2)w.GetMethod("NewCertificate",Static).Invoke(null,null))
+        using(var cert=(X509Certificate2)makeCert.Invoke(null,null))
         using(var relay=new Relay(hostPort))
         using(var dispatch=new Control()) {
             IntPtr ui=dispatch.Handle;
+            if(audio!=null) { audio.Attach(host,false); audio.Attach(viewer,true); }
+            var options=v.GetMethod("SetAudioOptions",Instance);
+            if(options!=null) options.Invoke(viewer,new object[]{duplex,duplex});
             string pin=(string)w.GetMethod("Fingerprint",Static).Invoke(null,new object[]{cert});
             Func<string,bool> allow=peer=>peer=="127.0.0.1";
             h.GetMethod("Start",Instance).Invoke(host,new object[]{IPAddress.Loopback,hostPort,cert,"394821",allow});
@@ -653,8 +748,20 @@ internal static class DisplayLatency
                             a.GetName().Version>=new Version(1,2) ? new PaintedFrames(view,primary.Size) : null));
                         try {
                             var scenes=mixed ? new[]{Scene.Editing,Scene.Scroll} : new[]{Scene.Typing,Scene.Editing,Scene.Scroll,Scene.Stress};
-                            foreach(var scene in scenes)
+                            if(audio!=null) audio.Wait();
+                            foreach(var scene in scenes) {
+                                int stereo=audio!=null ? Volatile.Read(ref audio.Received[0]) : 0;
+                                int mic=audio!=null ? Volatile.Read(ref audio.Received[1]) : 0;
+                                long begun=Now;
                                 Measure(desktop.Window,view,observer,probe,relay,scene,a.GetName().Version,pass,primary);
+                                if(audio!=null) {
+                                    double elapsed=Ms(Now-begun)/1000d;
+                                    stereo=Volatile.Read(ref audio.Received[0])-stereo;
+                                    mic=Volatile.Read(ref audio.Received[1])-mic;
+                                    Console.WriteLine("AUDIO LOAD mode={0} seconds={1:F2} stereo_packets={2} mic_packets={3}",scene,elapsed,stereo,mic);
+                                    if(stereo<elapsed*70 || mic<elapsed*70) throw new IOException("Sustained duplex audio load fell below 70% of nominal.");
+                                }
+                            }
                         } finally { if(probe!=null) view.Invoke(new MethodInvoker(probe.Dispose)); }
                     }
                 } catch(Exception e) { failure=e; }
@@ -678,7 +785,8 @@ internal static class DisplayLatency
                 Environment.GetEnvironmentVariable("RUNNER_OS")!="Windows" || !Environment.UserInteractive)
                 throw new InvalidOperationException("Run the two-output test on the disposable Windows runner.");
             if(args.Length<2 || args.Length>3) throw new ArgumentException("Expected host EXE, pass identifier and optional distinct viewer EXE.");
-            Compare(args[0],args.Length==3 ? args[2] : args[0],args[1]);
+            bool duplex=args.Length==3 && args[2]=="--duplex";
+            Compare(args[0],args.Length==3 && !duplex ? args[2] : args[0],args[1],duplex);
             return 0;
         } catch(Exception e) { Console.Error.WriteLine(e); return 1; }
     }
