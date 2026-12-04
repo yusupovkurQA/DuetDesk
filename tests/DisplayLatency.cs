@@ -948,7 +948,7 @@ internal static class DisplayLatency
                                 workload=="scroll60" ? new[]{Scene.Scroll} :
                                 workload=="motion" && v18 ? new[]{Scene.Scroll,Scene.Scroll,Scene.Stress,Scene.Redraw} :
                                 workload=="motion" ? new[]{Scene.Scroll,Scene.Stress,Scene.Redraw} :
-                                workload=="input" ? new[]{Scene.Typing,Scene.Click} : clicksOnly ? new[]{Scene.Click} : mixed ? new[]{Scene.Editing,Scene.Scroll} : new[]{Scene.Typing,Scene.Editing,Scene.Scroll,Scene.Stress};
+                                (workload=="input" || workload=="quickinput") ? new[]{Scene.Typing,Scene.Click} : clicksOnly ? new[]{Scene.Click} : mixed ? new[]{Scene.Editing,Scene.Scroll} : new[]{Scene.Typing,Scene.Editing,Scene.Scroll,Scene.Stress};
                             if(audio!=null) audio.Wait();
                             int scrollCount=0;
                             foreach(var scene in scenes) {

@@ -4,7 +4,7 @@ param(
     [switch]$DuplexComparison,
     [switch]$ClicksOnly,
     [switch]$PrepareDisplays,
-    [ValidateSet('motion','input','source','quick','scroll60')][string]$Workload,
+    [ValidateSet('motion','input','source','quick','quickinput','scroll60')][string]$Workload,
     [string]$MiddleMsi
 )
 $ErrorActionPreference = 'Stop'
@@ -64,7 +64,7 @@ $orders = if ($DuplexComparison) { @('ABC','BCA','CAB') } else { @('AB','BA') }
 if ($Workload) {
     $env:DUET_QA_LOAD_EXE = if ($MiddleMsi) {$middleExe.FullName} else {$current.FullName}
     if ($currentVersion -ge [version]'1.8') { $env:DUET_QA_SERIES = '1.8' }
-    $orders = if ($Workload -eq 'quick') { @('CE') } elseif ($MiddleMsi) { @('ABCDEF','DCFEBA','EFABCD') } else { @('ABCF','CFAB','FCBA') }
+    $orders = if ($Workload -in 'quick','quickinput') { @('CE') } elseif ($MiddleMsi) { @('ABCDEF','DCFEBA','EFABCD') } else { @('ABCF','CFAB','FCBA') }
 }
 $csv = Join-Path $env:RUNNER_TEMP 'DuetDesk-display-latency.csv'
 $raw = Join-Path $env:RUNNER_TEMP 'DuetDesk-pixel-samples.csv'
@@ -104,7 +104,7 @@ foreach ($order in $orders) {
     }
 }
 $nModes = if ($Workload -eq 'quick') {3} elseif ($Workload -eq 'scroll60') {1} elseif ($Workload -eq 'motion' -and $env:DUET_QA_SERIES -eq '1.8') {4} elseif ($Workload -eq 'motion') {3} elseif ($Workload) {2} elseif ($ClicksOnly) {1} else {4}
-$expected = $nModes * $(if ($Workload -eq 'quick') {2} elseif ($MiddleMsi) {18} elseif ($Workload) {12} elseif ($DuplexComparison) {9} else {4})
+$expected = $nModes * $(if ($Workload -in 'quick','quickinput') {2} elseif ($MiddleMsi) {18} elseif ($Workload) {12} elseif ($DuplexComparison) {9} else {4})
 if ($cases.Count -ne $expected) { throw "Expected $expected latency observations, found $($cases.Count)." }
 foreach ($case in $cases) {
     if ($case.mode -in 'typing','editing','click' -and [version]$case.version -ge [version]'1.2' -and
