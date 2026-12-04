@@ -31,7 +31,7 @@ if ($Workload) {
     if (!$devBat) { throw 'MSVC not available for the independent observer.' }
     Push-Location -LiteralPath $benchDir
     try {
-        $build = '"'+$devBat+'" >nul && cl /nologo /std:c++17 /EHsc /O2 /LD "'+(Join-Path $PSScriptRoot 'DisplayObserver.cpp')+'" /link /OUT:DisplayObserver.dll windowsapp.lib d3d11.lib dxgi.lib user32.lib'
+        $build = '"'+$devBat+'" >nul && cl /nologo /std:c++20 /EHsc /O2 /LD "'+(Join-Path $PSScriptRoot 'DisplayObserver.cpp')+'" /link /OUT:DisplayObserver.dll windowsapp.lib d3d11.lib dxgi.lib user32.lib'
         & cmd.exe /d /c $build
         if ($LASTEXITCODE) { throw 'Could not compile independent GPU observer.' }
     } finally { Pop-Location }
@@ -55,15 +55,18 @@ $samples = [Collections.Generic.List[object]]::new()
 # Counterbalance first-run effects. Each slot starts a fresh process, with each release's
 # managed and optional native payload loaded from its own application directory.
 $orders = if ($DuplexComparison) { @('ABC','BCA','CAB') } else { @('AB','BA') }
-if ($MiddleMsi) { $orders = @('ABCDE','CDEAB','EABCD') }
+if ($Workload) {
+    $env:DUET_QA_LOAD_EXE = if ($MiddleMsi) {$middleExe.FullName} else {$current.FullName}
+    $orders = if ($MiddleMsi) { @('ABCDEF','DEFCAB','FBCDAE') } else { @('ABCF','CFAB','FCBA') }
+}
 foreach ($order in $orders) {
     foreach ($slot in $order.ToCharArray()) {
-        $app = if ($slot -eq 'A') { $oldExe.FullName }
+        $app = if ($slot -in 'A','F') { $oldExe.FullName }
             elseif ($MiddleMsi -and $slot -in 'B','C') { $middleExe.FullName } else { $current.FullName }
         $pass = "$order-$slot"
         $arguments = @($app,$pass)
         if ($ClicksOnly) { $arguments += $(if ($slot -eq 'C') {'--duplex-click'} else {'--click'}) }
-        elseif ($slot -in 'C','E') { $arguments += '--duplex' }
+        elseif ($slot -in 'C','E','F') { $arguments += '--duplex' }
         & $test @arguments | ForEach-Object {
             if ($_ -match '^(PIXEL|CADENCE|AGE) SAMPLE ') {
                 $metric = $matches[1]
@@ -81,7 +84,7 @@ foreach ($order in $orders) {
     }
 }
 $nModes = if ($Workload) {2} elseif ($ClicksOnly) {1} else {4}
-$expected = $nModes * $(if ($MiddleMsi) {15} elseif ($DuplexComparison) {9} else {4})
+$expected = $nModes * $(if ($MiddleMsi) {18} elseif ($Workload) {12} elseif ($DuplexComparison) {9} else {4})
 if ($cases.Count -ne $expected) { throw "Expected $expected latency observations, found $($cases.Count)." }
 foreach ($case in $cases) {
     if ($case.mode -in 'typing','editing','click' -and [version]$case.version -ge [version]'1.2' -and

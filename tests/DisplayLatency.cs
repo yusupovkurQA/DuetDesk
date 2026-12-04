@@ -68,6 +68,7 @@ internal static class DisplayLatency
         long nextDownstream;
         internal readonly int ClientPort;
         internal long VideoBytes;
+        internal volatile int AlternateAudioPort;
         internal Relay(int hostPort)
         {
             listener.Start();
@@ -79,7 +80,7 @@ internal static class DisplayLatency
                         var server=new TcpClient { NoDelay=true };
                         peer.NoDelay=true;
                         lock(connections) { connections.Add(peer); connections.Add(server); }
-                        server.Connect(IPAddress.Loopback,hostPort);
+                        server.Connect(IPAddress.Loopback,i>0 && AlternateAudioPort!=0 ? AlternateAudioPort : hostPort);
                         var host=server.GetStream(); var viewer=peer.GetStream();
                         bool video=i==0;
                         new Thread(delegate() { Copy(viewer,host,false,video); }) { IsBackground=true }.Start();
@@ -173,18 +174,53 @@ internal static class DisplayLatency
         internal void Attach(object node,bool viewer)
         {
             var property=node.GetType().GetProperty("AudioFactory",Instance);
-            var contract=property.PropertyType.GetGenericArguments().Last();
+            property.SetValue(node,Factory(property.PropertyType,viewer),null);
+        }
+        internal Delegate Factory(Type delegateType,bool viewer)
+        {
+            var contract=delegateType.GetGenericArguments().Last();
             var cap=Expression.Parameter(typeof(bool),"capture");
             var mic=Expression.Parameter(typeof(bool),"microphone");
             var open=Expression.Call(Expression.Constant(this),GetType().GetMethod("Open"),
                 Expression.Constant(contract,typeof(Type)),Expression.Constant(viewer),cap,mic);
-            property.SetValue(node,Expression.Lambda(property.PropertyType,Expression.Convert(open,contract),cap,mic).Compile(),null);
+            return Expression.Lambda(delegateType,Expression.Convert(open,contract),cap,mic).Compile();
         }
         internal void Wait()
         {
             long end=Now+Ticks(9000);
             while(Now<end && (Volatile.Read(ref Received[0])<8 || Volatile.Read(ref Received[1])<8)) Thread.Sleep(10);
             if(Received[0]<8 || Received[1]<8) throw new IOException("Duplex audio load did not reach both receivers.");
+        }
+    }
+
+    // Older releases have no audio extension. Use the released 1.6 audio companions as
+    // a separate session routed over the same shaper; this models contention, not a feature of 1.5.
+    sealed class Sidecar : IDisposable
+    {
+        readonly TcpListener listener=new TcpListener(IPAddress.Loopback,0);
+        IDisposable host,viewer;
+        internal Sidecar(Relay relay,X509Certificate2 cert,string pin,AudioLoad audio,Action<string> log)
+        {
+            try {
+                string path=Environment.GetEnvironmentVariable("DUET_QA_LOAD_EXE");
+                var companion=Assembly.LoadFile(Path.GetFullPath(path)).GetType("DuetDesk.AudioCompanion",true);
+                var serve=companion.GetMethod("Host",Static);
+                var connect=companion.GetMethod("Viewer",Static);
+                listener.Start();
+                relay.AlternateAudioPort=Port(listener);
+                host=(IDisposable)serve.Invoke(null,new object[]{listener,IPAddress.Loopback,cert,
+                    audio.Factory(serve.GetParameters()[3].ParameterType,false),log});
+                var token=companion.GetField("Token",Instance).GetValue(host);
+                viewer=(IDisposable)connect.Invoke(null,new object[]{new IPEndPoint(IPAddress.Loopback,relay.ClientPort),
+                    pin,token,audio.Factory(connect.GetParameters()[3].ParameterType,true),log});
+                companion.GetMethod("SetOptions",Instance).Invoke(viewer,new object[]{3});
+            } catch { Dispose(); throw; }
+        }
+        public void Dispose()
+        {
+            if(viewer!=null) viewer.Dispose();
+            if(host!=null) host.Dispose();
+            listener.Stop();
         }
     }
 
@@ -720,6 +756,9 @@ internal static class DisplayLatency
             if(wrong!=0) throw new IOException("Final scrolled document contains "+wrong+" stale or incorrect color cells.");
         }
         double error=observer.DocumentPixelError(bounds);
+        // Fixed quiet interval across releases. Exclude both quality checks from interaction timing.
+        Thread.Sleep(1500);
+        double settledError=observer.DocumentPixelError(bounds);
         if(!keys) {
             int displayed=-1;
             for(long t=origin+Ticks(250);t<issued[count];t+=Ticks(5)) {
@@ -752,13 +791,13 @@ internal static class DisplayLatency
             "issue_interval_p50_ms={15:F1} issue_interval_p95_ms={16:F1} downstream_bytes={17} incoherent_reads={18} " +
             "sampled_age_p95_ms={19} final_grid_cells={20} elapsed_ms={21:F1} final_image_mean_rgb_error={22} "+
             "window_paint_samples={23} key_to_window_paint_p50_ms={24} key_to_window_paint_p95_ms={25} "+
-            "source_redraw_p50_ms={26} source_draw_to_viewer_paint_p50_ms={27} viewer_paint_to_screen_read_p50_ms={28} observer={29} frame_gap_p95_ms={30} observer_dropped={31}",
+            "source_redraw_p50_ms={26} source_draw_to_viewer_paint_p50_ms={27} viewer_paint_to_screen_read_p50_ms={28} observer={29} frame_gap_p95_ms={30} observer_dropped={31} settled_1500ms_mean_rgb_error={32}",
             version,pass,scene.ToString().ToLowerInvariant(),bounds.Width,bounds.Height,count,lat.Count,P(lat,.5),P(lat,.95),lat.Last(),
             P(upstream,.5),P(upstream,.95),P(downstream,.5),P(downstream,.95),P(gaps,.95),P(spacing,.5),P(spacing,.95),
             scenarioBytes,mismatch,ages.Count==0 ? "NA" : P(ages,.95).ToString("F1"),
             scene==Scene.Scroll ? 2*((bounds.Height+DocumentRow-1-DocumentRow/2)/DocumentRow) : 0,Ms(lastSample-origin),error.ToString("F2"),
             keyPaint.Count,PercentileOrNA(keyPaint,.5),PercentileOrNA(keyPaint,.95),PercentileOrNA(localPaint,.5),
-            PercentileOrNA(remotePaint,.5),PercentileOrNA(readback,.5),observer.Method,PercentileOrNA(intervals,.95),observer.Skipped-oldSkipped);
+            PercentileOrNA(remotePaint,.5),PercentileOrNA(readback,.5),observer.Method,PercentileOrNA(intervals,.95),observer.Skipped-oldSkipped,settledError.ToString("F3"));
         if(scene==Scene.Typing) Console.WriteLine("TYPING LATENCY version={0} pass={1} link_mbit=30 samples={2} key_to_pixels_p50_ms={3:F1} key_to_pixels_p95_ms={4:F1}",version,pass,count,P(lat,.5),P(lat,.95));
     }
 
@@ -780,6 +819,7 @@ internal static class DisplayLatency
         var w=hostRelease.GetType("DuetDesk.Wire",true);
         var makeCert=w.GetMethod("NewAudioHostCertificate",Static) ?? w.GetMethod("NewHostCertificate",Static) ?? w.GetMethod("NewCertificate",Static);
         AudioLoad audio=duplex ? new AudioLoad() : null;
+        bool externalAudio=duplex && h.GetProperty("AudioFactory",Instance)==null;
         Action<string> log=s=>Console.WriteLine("SESSION "+s);
         Func<Rectangle[]> output=()=>new[]{secondary};
         var freePort=new TcpListener(IPAddress.Loopback,0);
@@ -791,7 +831,7 @@ internal static class DisplayLatency
         using(var relay=new Relay(hostPort))
         using(var dispatch=new Control()) {
             IntPtr ui=dispatch.Handle;
-            if(audio!=null) { audio.Attach(host,false); audio.Attach(viewer,true); }
+            if(audio!=null && !externalAudio) { audio.Attach(host,false); audio.Attach(viewer,true); }
             var options=v.GetMethod("SetAudioOptions",Instance);
             if(options!=null) options.Invoke(viewer,new object[]{duplex,duplex});
             string pin=(string)w.GetMethod("Fingerprint",Static).Invoke(null,new object[]{cert});
@@ -809,6 +849,7 @@ internal static class DisplayLatency
                         if(Now-start>Ticks(15000)) throw new TimeoutException("Viewer did not open.");
                         if(view==null) Thread.Sleep(10);
                     }
+                    using(var sidecar=externalAudio ? new Sidecar(relay,cert,pin,audio,log) : null)
                     using(var observer=new Observer(secondary,primary.Size)) {
                         PaintedFrames probe=(PaintedFrames)view.Invoke(new Func<PaintedFrames>(()=>
                             a.GetName().Version>=new Version(1,2) ? new PaintedFrames(view,primary.Size) : null));
