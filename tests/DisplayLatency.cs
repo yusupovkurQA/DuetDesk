@@ -119,10 +119,12 @@ internal static class DisplayLatency
     internal sealed class PaintCompletion : NativeWindow, IDisposable
     {
         readonly Action<long> finished;
-        internal PaintCompletion(Form window,Action<long> finished)
-        { this.finished=finished; AssignHandle(window.Handle); }
+        readonly Action starting;
+        internal PaintCompletion(Form window,Action<long> finished,Action starting=null)
+        { this.finished=finished; this.starting=starting; AssignHandle(window.Handle); }
         protected override void WndProc(ref Message message)
         {
+            if(message.Msg==0x000F && starting!=null) starting();
             base.WndProc(ref message);
             if(message.Msg==0x000F) finished(Now);
         }
@@ -138,42 +140,67 @@ internal static class DisplayLatency
         readonly Size source;
         readonly FieldInfo canvasField, sizeField, bitsField;
         readonly PaintCompletion hook;
+        readonly IntPtr update;
+        readonly Rectangle viewport;
+        int centerState,footerState;
         internal long[] Times;
         internal Scene Mode;
         [DllImport("gdi32.dll")] static extern bool GdiFlush();
+        [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int x1,int y1,int x2,int y2);
+        [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr handle);
+        [DllImport("gdi32.dll")] static extern bool PtInRegion(IntPtr region,int x,int y);
+        [DllImport("user32.dll")] static extern int GetUpdateRgn(IntPtr window,IntPtr region,bool erase);
+        bool hasRegion;
         internal PaintedFrames(Form view,Size source)
         {
             this.view=view; this.source=source;
             canvasField=view.GetType().GetField("canvas",Instance);
             sizeField=canvasField.FieldType.GetField("Size",Instance);
             bitsField=canvasField.FieldType.GetField("bits",Instance);
-            hook=new PaintCompletion(view,Painted);
+            viewport=(Rectangle)view.GetType().GetProperty("ImageBounds",Instance).GetValue(view,null);
+            update=CreateRectRgn(0,0,0,0);
+            if(update==IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+            hook=new PaintCompletion(view,Painted,delegate {
+                hasRegion=Times!=null && GetUpdateRgn(view.Handle,update,false)>1;
+            });
         }
-        int MarkerInCanvas(IntPtr pixels,Size size,Rectangle marker)
+        internal void Begin(Scene mode,long[] times)
         {
-            int y=Coordinate(marker.Top+marker.Height/2,source.Height,size.Height);
+            Mode=mode; centerState=footerState=Calibration; Times=times;
+        }
+        int MarkerInCanvas(IntPtr pixels,Size size,Rectangle marker,ref int displayed)
+        {
+            int row=marker.Top+marker.Height/2;
+            int y=Coordinate(row,source.Height,size.Height);
+            int viewY=viewport.Top+Coordinate(row,source.Height,viewport.Height);
             int number=0;
             for(int bit=0;bit<10;bit++) {
-                int x=Coordinate(marker.Left+8+16*bit,source.Width,size.Width);
+                int col=marker.Left+8+16*bit;
+                int x=Coordinate(col,source.Width,size.Width);
                 int level=Marshal.ReadByte(pixels,(y*size.Width+x)*4+2);
                 if(level>55 && level<200 || bit==0 && level>55 || bit==1 && level<200) return -1;
-                if(bit>=2 && level>=200) number|=1<<(bit-2);
+                if(bit<2) continue;
+                int mask=1<<(bit-2);
+                if(level>=200) number|=mask;
+                if(PtInRegion(update,viewport.Left+Coordinate(col,source.Width,viewport.Width),viewY))
+                    displayed=(displayed & ~mask) | (number & mask);
             }
-            return number;
+            return number==displayed ? number : -1;
         }
         void Painted(long completed)
         {
-            if(Times==null) return;
+            if(!hasRegion || Times==null) return;
             object canvas=canvasField.GetValue(view);
             if(canvas==null) return;
             GdiFlush(); // Synchronize CPU access to the DIB after the timed paint.
             IntPtr pixels=(IntPtr)bitsField.GetValue(canvas);
             var size=(Size)sizeField.GetValue(canvas);
-            int frame=MarkerInCanvas(pixels,size,Marker(source));
-            if(frame<1 || frame>=Times.Length || (Mode==Scene.Editing && MarkerInCanvas(pixels,size,Footer(source))!=frame)) return;
+            int frame=MarkerInCanvas(pixels,size,Marker(source),ref centerState);
+            int footer=Mode==Scene.Editing ? MarkerInCanvas(pixels,size,Footer(source),ref footerState) : frame;
+            if(frame<1 || frame>=Times.Length || footer!=frame) return;
             Interlocked.CompareExchange(ref Times[frame],completed,0);
         }
-        public void Dispose() { hook.Dispose(); }
+        public void Dispose() { hook.Dispose(); DeleteObject(update); }
     }
 
     sealed class Source : Form
@@ -423,7 +450,8 @@ internal static class DisplayLatency
         source.Invoke(new MethodInvoker(delegate { source.Reset(scene); }));
         long start=Now;
         bool coherent;
-        while(observer.Frame(scene==Scene.Scroll,out coherent)!=Calibration || !coherent || GetForegroundWindow()!=source.Handle) {
+        while(observer.Frame(scene==Scene.Scroll,out coherent)!=Calibration || !coherent ||
+            (scene==Scene.Editing && observer.FooterFrame()!=Calibration) || GetForegroundWindow()!=source.Handle) {
             if(Now-start>Ticks(15000)) throw new TimeoutException("Test source did not receive focus or its calibration marker did not reach the viewer: "+scene);
             Thread.Sleep(5);
         }
@@ -471,7 +499,7 @@ internal static class DisplayLatency
             }
         }
         bool verifyPaint=keys && probe!=null;
-        if(verifyPaint) view.Invoke(new MethodInvoker(delegate { probe.Mode=scene; probe.Times=painted; }));
+        if(verifyPaint) view.Invoke(new MethodInvoker(delegate { probe.Begin(scene,painted); }));
         long bytes=Interlocked.Read(ref relay.VideoBytes), origin=Now;
         Exception driverFailure=null;
         var sender=new Thread(delegate() {
