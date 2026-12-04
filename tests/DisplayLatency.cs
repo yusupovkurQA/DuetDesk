@@ -405,6 +405,16 @@ internal static class DisplayLatency
             Activate(); SetForegroundWindow(Handle);
             Refresh();
         }
+        internal byte[] ReferenceDocument()
+        {
+            var data=document.LockBits(new Rectangle(Point.Empty,document.Size),ImageLockMode.ReadOnly,document.PixelFormat);
+            try {
+                byte[] rgb=new byte[document.Width*document.Height*3];
+                for(int y=0;y<document.Height;y++)
+                    Marshal.Copy(IntPtr.Add(data.Scan0,y*data.Stride),rgb,y*document.Width*3,document.Width*3);
+                return rgb;
+            } finally { document.UnlockBits(data); }
+        }
         internal void Change(int step)
         {
             if (step < 1 || step >= Received.Length) throw new InvalidOperationException("Unexpected source input count: " + step);
@@ -491,6 +501,7 @@ internal static class DisplayLatency
         [DllImport("DisplayObserver.dll")] static extern int ReadObserver(IntPtr handle,[Out] byte[] rows,out long ticks,out int missed);
         [DllImport("DisplayObserver.dll")] static extern int WgcOptions(IntPtr handle,out long interval,out int cursor);
         [DllImport("DisplayObserver.dll")] internal static extern int DisplayRefresh(int x,int y,out int hz,out uint numerator,out uint denominator,out long qpcPeriod);
+        [DllImport("DisplayObserver.dll")] static extern int CheckScrollImage(IntPtr capture,byte[] content,int bytes,int firstRow,int rowHeight,Rectangle marker,out int different,out int strong,out int wrongCells,out long rgbTotal);
         [DllImport("DisplayObserver.dll")] static extern void CloseObserver(IntPtr handle);
         IntPtr capture;
         byte[] rows;
@@ -498,6 +509,14 @@ internal static class DisplayLatency
         internal string Method = "GDI";
         internal long Timestamp;
         internal int Skipped;
+        internal void CheckFullScroll(byte[] reference,int serial,out int different,out int strong,out int wrongCells,out long rgb)
+        {
+            var r=Marker(source);
+            // RECT is L,T,R,B; System.Drawing.Rectangle stores X,Y,Width,Height.
+            int hr=CheckScrollImage(capture,reference,reference.Length,serial*DocumentRow,DocumentRow,
+                new Rectangle(r.Left,r.Top,r.Right,r.Bottom),out different,out strong,out wrongCells,out rgb);
+            if(hr<0) Marshal.ThrowExceptionForHR(hr);
+        }
         IntPtr rawRow;
         internal int BgrFrame(IntPtr pixels,int stride,Scene scene,out bool coherent)
         {
@@ -737,6 +756,10 @@ internal static class DisplayLatency
     {
         string mode=scene.ToString().ToLowerInvariant()+(rate==60 ? "60" : "");
         Calibrate(source,observer,scene);
+        bool auditScroll=Environment.GetEnvironmentVariable("DUET_QA_SCENES")=="integrity";
+        byte[] reference=auditScroll ? (byte[])source.Invoke(new Func<byte[]>(source.ReferenceDocument)) : null;
+        int auditFrames=0,auditExact=0,auditWrongCells=0,auditStrong=0,auditSerialRegressions=0,auditLatest=0;
+        long auditStamp=0;
         bool keys=IsKey(scene) || scene==Scene.Click;
         int count=keys ? 32 : (rate==60 ? MaxChanges : Changes);
         long[] issued=new long[count+1], painted=new long[count+1], sampledAt=new long[count+1];
@@ -807,6 +830,18 @@ internal static class DisplayLatency
                 int frame=observer.Frame(scene,out coherent);
                 long sampled=observer.Timestamp, polled=Now;
                 gaps.Add(Ms(polled-lastSample)); lastSample=polled;
+                if(auditScroll && sampled!=auditStamp && frame>=1 && frame<=count && Interlocked.Read(ref issued[frame])!=0) {
+                    auditStamp=sampled;
+                    int different,strong,cells; long rgb;
+                    observer.CheckFullScroll(reference,frame,out different,out strong,out cells,out rgb);
+                    auditFrames++; if(different==0) auditExact++;
+                    if(strong>auditStrong) auditStrong=strong;
+                    if(cells!=0) auditWrongCells++;
+                    if(frame<auditLatest) auditSerialRegressions++;
+                    auditLatest=frame;
+                    Console.WriteLine("INTEGRITY FRAME pass={0} mode={1} serial={2} different_pixels={3} strong_pixels={4} wrong_grid_cells={5} rgb_sum={6}",
+                        pass,mode,frame,different,strong,cells,rgb);
+                }
                 if(frame>=1 && frame<=count && Interlocked.Read(ref issued[frame])!=0) {
                     // Verify the distant status marker on the actual output, outside the
                     // central marker latency clock. The next key waits for both markers.
@@ -834,6 +869,13 @@ internal static class DisplayLatency
             if(trackPaint) view.Invoke(new MethodInvoker(delegate { probe.Times=null; }));
         }
         long scenarioBytes=Interlocked.Read(ref relay.VideoBytes)-bytes;
+        if(auditScroll) {
+            long pixels=bounds.Width*bounds.Height-Marker(bounds.Size).Width*Marker(bounds.Size).Height;
+            Console.WriteLine("INTEGRITY SUMMARY pass={0} mode={1} checked_frames={2} pixels_per_frame={3} exact_frames={4} frames_with_wrong_grid={5} max_strong_pixels={6} serial_regressions={7}",
+                pass,mode,auditFrames,pixels,auditExact,auditWrongCells,auditStrong,auditSerialRegressions);
+            if(auditFrames<10 || auditWrongCells>0 || auditSerialRegressions>0)
+                throw new IOException("Full-screen scroll integrity failed in "+pass+" / "+mode);
+        }
         if(lat.Count<3 || source.Received.Take(count+1).Count(t=>t!=0)!=count) throw new IOException("Missing benchmark events in "+scene);
         if(scene==Scene.Scroll) {
             int wrong=observer.CountWrongDocumentCells(count);
@@ -949,6 +991,7 @@ internal static class DisplayLatency
             v.GetMethod("Start",Instance,null,new[]{typeof(string),typeof(int),typeof(string),typeof(string),typeof(int)},null)
                 .Invoke(viewer,new object[]{"127.0.0.1",relay.ClientPort,"394821",pin,1});
             Exception failure=null;
+            string workload=Environment.GetEnvironmentVariable("DUET_QA_SCENES");
             var observe=new Thread(delegate() {
                 try {
                     Form view=null;
@@ -959,13 +1002,13 @@ internal static class DisplayLatency
                         if(view==null) Thread.Sleep(10);
                     }
                     using(var sidecar=externalAudio ? new Sidecar(relay,cert,pin,audio,log) : null)
-                    using(var observer=new Observer(secondary,primary.Size)) {
+                    using(var observer=new Observer(secondary,primary.Size,true,workload=="integrity" ? 4 : 0)) {
                         PaintedFrames probe=(PaintedFrames)view.Invoke(new Func<PaintedFrames>(()=>
                             a.GetName().Version>=new Version(1,2) ? new PaintedFrames(view,primary.Size) : null));
                         try {
-                            string workload=Environment.GetEnvironmentVariable("DUET_QA_SCENES");
                             bool v18=Environment.GetEnvironmentVariable("DUET_QA_SERIES")=="1.8";
-                            var scenes=workload=="quick" ? new[]{Scene.Scroll,Scene.Scroll,Scene.Redraw} :
+                            var scenes=workload=="integrity" ? new[]{Scene.Scroll,Scene.Scroll} :
+                                workload=="quick" ? new[]{Scene.Scroll,Scene.Scroll,Scene.Redraw} :
                                 workload=="scroll60" ? new[]{Scene.Scroll} :
                                 workload=="motion" && v18 ? new[]{Scene.Scroll,Scene.Scroll,Scene.Stress,Scene.Redraw} :
                                 workload=="motion" ? new[]{Scene.Scroll,Scene.Stress,Scene.Redraw} :

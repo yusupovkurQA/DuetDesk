@@ -196,4 +196,31 @@ extern "C" __declspec(dllexport) HRESULT WINAPI WgcOptions(Observer* obj,LONGLON
         return S_OK;
     } catch(...) {return to_hresult();}
 }
+extern "C" __declspec(dllexport) HRESULT WINAPI CheckScrollImage(Observer* obj,const unsigned char* content,int bytes,
+        int firstRow,int rowHeight,RECT marker,int* different,int* strong,int* wrongCells,LONGLONG* rgbTotal) noexcept {
+    if(!obj || !obj->fullWidth || !content || firstRow<0 || rowHeight<=0) return E_INVALIDARG;
+    const int w=obj->fullWidth,h=obj->fullHeight;
+    if(static_cast<LONGLONG>(firstRow+h)*w*3>bytes) return E_INVALIDARG;
+    *different=*strong=*wrongCells=0; *rgbTotal=0;
+    for(int y=0;y<h;y++) {
+        auto expected=content+static_cast<size_t>(firstRow+y)*w*3;
+        auto current=obj->packed.data()+static_cast<size_t>(y)*w*3;
+        if(std::memcmp(expected,current,w*3)==0) continue;
+        for(int x=0;x<w;x++,expected+=3,current+=3) {
+            if(y>=marker.top && y<marker.bottom && x>=marker.left && x<marker.right) continue;
+            int b=std::abs(static_cast<int>(expected[0])-current[0]);
+            int g=std::abs(static_cast<int>(expected[1])-current[1]);
+            int r=std::abs(static_cast<int>(expected[2])-current[2]);
+            if(!(r|g|b)) continue;
+            (*different)++;
+            *rgbTotal+=r+g+b;
+            auto worst=std::max({b,g,r});
+            if(worst>=48) {
+                (*strong)++;
+                if(y%rowHeight==rowHeight/2 && (x==40 || x==w-40)) (*wrongCells)++;
+            }
+        }
+    }
+    return S_OK;
+}
 extern "C" __declspec(dllexport) void WINAPI CloseObserver(Observer* obj) noexcept { delete obj; }
