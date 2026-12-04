@@ -23,7 +23,8 @@ internal static class DisplayLatency
     const BindingFlags Instance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
     const BindingFlags Static = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
     const int Changes = 100, Calibration = 244, DocumentRow = 28;
-    enum Scene { Typing, Scroll, Stress }
+    enum Scene { Typing, Editing, Scroll, Stress }
+    static bool IsKey(Scene scene) { return scene==Scene.Typing || scene==Scene.Editing; }
     static long Now { get { return Stopwatch.GetTimestamp(); } }
     static double Ms(long ticks) { return ticks * 1000.0 / Stopwatch.Frequency; }
     static long Ticks(int ms) { return Stopwatch.Frequency * ms / 1000; }
@@ -31,7 +32,7 @@ internal static class DisplayLatency
     static double P(List<double> values, double q) { return values.OrderBy(x => x).ElementAt((int)Math.Ceiling(q * values.Count) - 1); }
     // Keep fine-grained timing local to the observer, input driver, and link shaper.
     // Changing the process timer resolution would also alter the measured release's waits.
-    sealed class Deadline : WaitHandle
+    internal sealed class Deadline : WaitHandle
     {
         [DllImport("kernel32.dll", EntryPoint="CreateWaitableTimerExW", ExactSpelling=true, SetLastError=true)]
         static extern SafeWaitHandle CreateTimer(IntPtr attributes, IntPtr name, uint flags, uint access);
@@ -109,6 +110,71 @@ internal static class DisplayLatency
     }
     static int ProbeY(int height) { return height / 2 / DocumentRow * DocumentRow + DocumentRow / 2; }
     static Rectangle Marker(Size size) { return new Rectangle(size.Width / 2 - 80, ProbeY(size.Height) - 12, 160, 24); }
+    static Rectangle Footer(Size size) { return new Rectangle(size.Width-192, size.Height-54, 160, 24); }
+    static int Coordinate(int value,int source,int target)
+    { return Math.Min(target-1,(int)Math.Round((value+.5)*target/source-.5)); }
+
+    // WinForms' public Paint event fires before MonitorWindow paints the canvas. Timestamp
+    // the return from the normal WM_PAINT handler; WM_PRINT and DrawToBitmap are excluded.
+    internal sealed class PaintCompletion : NativeWindow, IDisposable
+    {
+        readonly Action<long> finished;
+        internal PaintCompletion(Form window,Action<long> finished)
+        { this.finished=finished; AssignHandle(window.Handle); }
+        protected override void WndProc(ref Message message)
+        {
+            base.WndProc(ref message);
+            if(message.Msg==0x000F) finished(Now);
+        }
+        public void Dispose() { ReleaseHandle(); }
+    }
+
+    // Inspect the sequence in the already-painted canvas on its owning thread AFTER taking
+    // the timestamp. This avoids any extra screen readback or redraw in the measured interval.
+    // The independently composited screen sample below must also confirm every serialized key.
+    sealed class PaintedFrames : IDisposable
+    {
+        readonly Form view;
+        readonly Size source;
+        readonly FieldInfo canvasField, sizeField, bitsField;
+        readonly PaintCompletion hook;
+        internal long[] Times;
+        internal Scene Mode;
+        [DllImport("gdi32.dll")] static extern bool GdiFlush();
+        internal PaintedFrames(Form view,Size source)
+        {
+            this.view=view; this.source=source;
+            canvasField=view.GetType().GetField("canvas",Instance);
+            sizeField=canvasField.FieldType.GetField("Size",Instance);
+            bitsField=canvasField.FieldType.GetField("bits",Instance);
+            hook=new PaintCompletion(view,Painted);
+        }
+        int MarkerInCanvas(IntPtr pixels,Size size,Rectangle marker)
+        {
+            int y=Coordinate(marker.Top+marker.Height/2,source.Height,size.Height);
+            int number=0;
+            for(int bit=0;bit<10;bit++) {
+                int x=Coordinate(marker.Left+8+16*bit,source.Width,size.Width);
+                int level=Marshal.ReadByte(pixels,(y*size.Width+x)*4+2);
+                if(level>55 && level<200 || bit==0 && level>55 || bit==1 && level<200) return -1;
+                if(bit>=2 && level>=200) number|=1<<(bit-2);
+            }
+            return number;
+        }
+        void Painted(long completed)
+        {
+            if(Times==null) return;
+            object canvas=canvasField.GetValue(view);
+            if(canvas==null) return;
+            GdiFlush(); // Synchronize CPU access to the DIB after the timed paint.
+            IntPtr pixels=(IntPtr)bitsField.GetValue(canvas);
+            var size=(Size)sizeField.GetValue(canvas);
+            int frame=MarkerInCanvas(pixels,size,Marker(source));
+            if(frame<1 || frame>=Times.Length || (Mode==Scene.Editing && MarkerInCanvas(pixels,size,Footer(source))!=frame)) return;
+            Interlocked.CompareExchange(ref Times[frame],completed,0);
+        }
+        public void Dispose() { hook.Dispose(); }
+    }
 
     sealed class Source : Form
     {
@@ -118,6 +184,7 @@ internal static class DisplayLatency
         int sequence, offset;
         string typed = "";
         internal readonly long[] Received = new long[Changes + 1];
+        internal readonly long[] Drawn = new long[Changes + 1];
         internal Source(Rectangle location)
         {
             AutoScaleMode = AutoScaleMode.None;
@@ -163,6 +230,7 @@ internal static class DisplayLatency
         {
             scene = mode; sequence = Calibration; offset = 0; typed = "";
             Array.Clear(Received,0,Received.Length);
+            Array.Clear(Drawn,0,Drawn.Length);
             Activate(); SetForegroundWindow(Handle);
             Refresh();
         }
@@ -172,17 +240,19 @@ internal static class DisplayLatency
             Interlocked.Exchange(ref Received[step],Now);
             sequence = step;
             offset = scene == Scene.Scroll ? step * DocumentRow : scene == Scene.Stress ? (step * 11) % 61 : 0;
-            if (scene == Scene.Typing) {
+            if (IsKey(scene)) {
                 typed += "x";
                 Invalidate(EditArea);
+                if(scene==Scene.Editing) Invalidate(Footer(ClientSize));
             } else Invalidate();
             Update();
+            Interlocked.Exchange(ref Drawn[step],Now);
         }
         Rectangle EditArea { get { var r=Marker(ClientSize); return new Rectangle(r.Left-2,r.Top-32,Math.Max(r.Width+4,252),60); } }
         protected override void OnKeyPress(KeyPressEventArgs e)
         {
             base.OnKeyPress(e);
-            if (scene == Scene.Typing && Char.ToUpperInvariant(e.KeyChar) == 'X') {
+            if (IsKey(scene) && Char.ToUpperInvariant(e.KeyChar) == 'X') {
                 Change(typed.Length + 1);
                 e.Handled = true;
             }
@@ -201,13 +271,18 @@ internal static class DisplayLatency
             var bitmap = scene == Scene.Stress ? noise : document;
             e.Graphics.DrawImage(bitmap,clip,new Rectangle(clip.X,clip.Y+offset,clip.Width,clip.Height),GraphicsUnit.Pixel);
             var r = Marker(ClientSize);
-            if (scene == Scene.Typing) {
+            if (IsKey(scene)) {
                 e.Graphics.FillRectangle(Brushes.White, EditArea);
                 e.Graphics.DrawString(typed + "|",font,Brushes.Black,r.X,r.Y-24);
             }
+            DrawMarker(e.Graphics,r);
+            if(scene==Scene.Editing) DrawMarker(e.Graphics,Footer(ClientSize));
+        }
+        void DrawMarker(Graphics target,Rectangle r)
+        {
             for (int b=0;b<10;b++) {
                 bool white = b==1 || (b>=2 && (sequence & (1<<(b-2)))!=0);
-                e.Graphics.FillRectangle(white ? Brushes.White : Brushes.Black, r.X+b*16,r.Y,16,r.Height);
+                target.FillRectangle(white ? Brushes.White : Brushes.Black, r.X+b*16,r.Y,16,r.Height);
             }
         }
         protected override void Dispose(bool disposing)
@@ -223,8 +298,8 @@ internal static class DisplayLatency
         readonly Size source;
         readonly Bitmap line;
         readonly Graphics graphics;
-        int X(int sourceX) { return Math.Min(dest.Width-1,(int)Math.Round((sourceX+.5)*dest.Width/source.Width-.5)); }
-        int Y(int sourceY) { return Math.Min(dest.Height-1,(int)Math.Round((sourceY+.5)*dest.Height/source.Height-.5)); }
+        int X(int sourceX) { return Coordinate(sourceX,source.Width,dest.Width); }
+        int Y(int sourceY) { return Coordinate(sourceY,source.Height,dest.Height); }
         internal Observer(Rectangle display, Size source)
         {
             this.source=source;
@@ -248,14 +323,25 @@ internal static class DisplayLatency
         internal int Decode(bool document, out bool coherent)
         {
             int y=ProbeY(source.Height);
+            int result=ReadMarker(Marker(source));
+            int row=y/DocumentRow+(result==Calibration ? 0 : result);
+            coherent=result>=0 && (!document || (Cell(40,row,false) && Cell(source.Width-40,row,true)));
+            return result;
+        }
+        internal int FooterFrame()
+        {
+            var footer=Footer(source);
+            Sample(footer.Top+footer.Height/2);
+            return ReadMarker(footer);
+        }
+        int ReadMarker(Rectangle marker)
+        {
             int result=0;
             for (int b=0;b<10;b++) {
-                int level=line.GetPixel(X(Marker(source).Left+8+16*b),0).R;
-                if (level>55 && level<200 || b==0 && level>55 || b==1 && level<200) { coherent=false; return -1; }
+                int level=line.GetPixel(X(marker.Left+8+16*b),0).R;
+                if (level>55 && level<200 || b==0 && level>55 || b==1 && level<200) return -1;
                 if (b>=2 && level>=200) result|=1<<(b-2);
             }
-            int row=y/DocumentRow+(result==Calibration ? 0 : result);
-            coherent=!document || (Cell(40,row,false) && Cell(source.Width-40,row,true));
             return result;
         }
         internal int CountWrongDocumentCells(int offsetRows)
@@ -346,7 +432,7 @@ internal static class DisplayLatency
     static void Send(Form view, IntPtr sourceHandle, Rectangle bounds, Scene scene)
     {
         if(GetForegroundWindow()!=sourceHandle) throw new InvalidOperationException("Test source lost the foreground.");
-        if(scene==Scene.Typing) {
+        if(IsKey(scene)) {
             var down=Message.Create(view.Handle,0x100,(IntPtr)(int)Keys.X,(IntPtr)1);
             var up=Message.Create(view.Handle,0x101,(IntPtr)(int)Keys.X,(IntPtr)1);
             if(!view.PreProcessMessage(ref down) || !view.PreProcessMessage(ref up)) throw new IOException("Viewer did not route the test key.");
@@ -360,11 +446,12 @@ internal static class DisplayLatency
         }
     }
 
-    static void Measure(Source source, Form view, Observer observer, Relay relay, Scene scene, Version version, string pass, Rectangle bounds)
+    static void Measure(Source source, Form view, Observer observer, PaintedFrames probe, Relay relay, Scene scene, Version version, string pass, Rectangle bounds)
     {
         Calibrate(source,observer,scene);
-        int count=scene==Scene.Typing ? 32 : Changes;
-        long[] issued=new long[count+1];
+        bool keys=IsKey(scene);
+        int count=keys ? 32 : Changes;
+        long[] issued=new long[count+1], painted=new long[count+1], sampledAt=new long[count+1];
         var lat=new List<double>(); var upstream=new List<double>(); var downstream=new List<double>();
         var ages=new List<double>(); var gaps=new List<double>(); var spacing=new List<double>();
         int seen=0, mismatch=0, stop=0;
@@ -383,6 +470,8 @@ internal static class DisplayLatency
                     (proc.TotalProcessorTime-oldCpu).TotalMilliseconds*1000/elapsed);
             }
         }
+        bool verifyPaint=keys && probe!=null;
+        if(verifyPaint) view.Invoke(new MethodInvoker(delegate { probe.Mode=scene; probe.Times=painted; }));
         long bytes=Interlocked.Read(ref relay.VideoBytes), origin=Now;
         Exception driverFailure=null;
         var sender=new Thread(delegate() {
@@ -390,7 +479,7 @@ internal static class DisplayLatency
                 using(var pacing=new Deadline())
                 for(int i=1;i<=count && Volatile.Read(ref stop)==0;i++) {
                     if(i>1) {
-                        if(scene==Scene.Typing) {
+                        if(keys) {
                             while(Volatile.Read(ref seen)<i-1 && Volatile.Read(ref stop)==0) pacing.Until(Now+Ticks(2));
                             if(Volatile.Read(ref stop)!=0) return;
                             // Inter-keystroke quiet time exceeds the 1.2 interaction window.
@@ -426,17 +515,22 @@ internal static class DisplayLatency
                 long sampled=Now;
                 gaps.Add(Ms(sampled-lastSample)); lastSample=sampled;
                 if(frame>=1 && frame<=count && Interlocked.Read(ref issued[frame])!=0) {
+                    // Verify the distant status marker on the actual output, outside the
+                    // central marker latency clock. The next key waits for both markers.
+                    if(coherent && frame>Volatile.Read(ref seen) && scene==Scene.Editing)
+                        coherent=observer.FooterFrame()==frame;
                     if(!coherent) mismatch++;
                     else if(frame>Volatile.Read(ref seen)) {
                         long sent=Interlocked.Read(ref issued[frame]), arrived=Interlocked.Read(ref source.Received[frame]);
                         if(arrived<sent || arrived>sampled) throw new IOException("Unexpected source timestamp at frame "+frame);
                         lat.Add(Ms(sampled-sent)); upstream.Add(Ms(arrived-sent)); downstream.Add(Ms(sampled-arrived));
+                        sampledAt[frame]=sampled;
                         Volatile.Write(ref seen,frame);
                     }
                 }
                 // During continuous activity, sample the age of the last verified displayed state
                 // even if the current read catches a partially changing or undecodable marker.
-                if(scene!=Scene.Typing && sampled-origin>Ticks(250) && Interlocked.Read(ref issued[count])==0) {
+                if(!keys && sampled-origin>Ticks(250) && Interlocked.Read(ref issued[count])==0) {
                     int latest=Volatile.Read(ref seen);
                     ages.Add(Ms(sampled-(latest==0 ? origin : Interlocked.Read(ref issued[latest]))));
                 }
@@ -444,36 +538,60 @@ internal static class DisplayLatency
                     ", seen="+seen+", source_events="+source.Received.Count(t=>t!=0)+", incoherent_reads="+mismatch);
                 if(seen<count) pacing.Until(Now+Ticks(2));
             }
-        } finally { Volatile.Write(ref stop,1); sender.Join(2000); }
+        } finally {
+            Volatile.Write(ref stop,1); sender.Join(2000);
+            if(verifyPaint) view.Invoke(new MethodInvoker(delegate { probe.Times=null; }));
+        }
         long scenarioBytes=Interlocked.Read(ref relay.VideoBytes)-bytes;
         if(lat.Count<3 || source.Received.Take(count+1).Count(t=>t!=0)!=count) throw new IOException("Missing benchmark events in "+scene);
-        double error=0;
         if(scene==Scene.Scroll) {
             int wrong=observer.CountWrongDocumentCells(count);
             if(wrong!=0) throw new IOException("Final scrolled document contains "+wrong+" stale or incorrect color cells.");
-            error=observer.DocumentPixelError(bounds);
         }
-        if(scene!=Scene.Typing && ages.Count==0) throw new IOException("Missing continuous activity samples.");
+        double error=observer.DocumentPixelError(bounds);
+        if(!keys && ages.Count==0) throw new IOException("Missing continuous activity samples.");
         for(int i=2;i<=count;i++) spacing.Add(Ms(issued[i]-issued[i-1]));
+        var keyPaint=new List<double>(); var localPaint=new List<double>();
+        var remotePaint=new List<double>(); var readback=new List<double>();
+        if(verifyPaint) for(int i=1;i<=count;i++) {
+            long sourceDrawn=Interlocked.Read(ref source.Drawn[i]);
+            if(painted[i]<issued[i] || sampledAt[i]==0 || sourceDrawn<source.Received[i])
+                throw new IOException("Missing independently verified paint at key "+i+" in "+scene);
+            keyPaint.Add(Ms(painted[i]-issued[i]));
+            localPaint.Add(Ms(sourceDrawn-source.Received[i]));
+            remotePaint.Add(Ms(painted[i]-sourceDrawn));
+            readback.Add(Ms(sampledAt[i]-painted[i]));
+        }
         Console.WriteLine("DISPLAY LATENCY version={0} pass={1} mode={2} link_mbit=30 source={3}x{4} changes={5} observed={6} " +
             "presented_p50_ms={7:F1} presented_p95_ms={8:F1} final_ms={9:F1} source_handler_p50_ms={10:F1} source_handler_p95_ms={11:F1} " +
             "handler_to_pixels_p50_ms={12:F1} handler_to_pixels_p95_ms={13:F1} observer_interval_p95_ms={14:F1} " +
             "issue_interval_p50_ms={15:F1} issue_interval_p95_ms={16:F1} downstream_bytes={17} incoherent_reads={18} " +
-            "sampled_age_p95_ms={19} final_grid_cells={20} elapsed_ms={21:F1} final_image_mean_rgb_error={22}",
+            "sampled_age_p95_ms={19} final_grid_cells={20} elapsed_ms={21:F1} final_image_mean_rgb_error={22} "+
+            "window_paint_samples={23} key_to_window_paint_p50_ms={24} key_to_window_paint_p95_ms={25} "+
+            "source_redraw_p50_ms={26} source_draw_to_viewer_paint_p50_ms={27} viewer_paint_to_screen_read_p50_ms={28}",
             version,pass,scene.ToString().ToLowerInvariant(),bounds.Width,bounds.Height,count,lat.Count,P(lat,.5),P(lat,.95),lat.Last(),
             P(upstream,.5),P(upstream,.95),P(downstream,.5),P(downstream,.95),P(gaps,.95),P(spacing,.5),P(spacing,.95),
             scenarioBytes,mismatch,ages.Count==0 ? "NA" : P(ages,.95).ToString("F1"),
-            scene==Scene.Scroll ? 2*((bounds.Height+DocumentRow-1-DocumentRow/2)/DocumentRow) : 0,Ms(lastSample-origin),scene==Scene.Scroll ? error.ToString("F2") : "NA");
+            scene==Scene.Scroll ? 2*((bounds.Height+DocumentRow-1-DocumentRow/2)/DocumentRow) : 0,Ms(lastSample-origin),error.ToString("F2"),
+            keyPaint.Count,PercentileOrNA(keyPaint,.5),PercentileOrNA(keyPaint,.95),PercentileOrNA(localPaint,.5),
+            PercentileOrNA(remotePaint,.5),PercentileOrNA(readback,.5));
         if(scene==Scene.Typing) Console.WriteLine("TYPING LATENCY version={0} pass={1} link_mbit=30 samples={2} key_to_pixels_p50_ms={3:F1} key_to_pixels_p95_ms={4:F1}",version,pass,count,P(lat,.5),P(lat,.95));
     }
 
-    static void Compare(string path,string pass)
+    static string PercentileOrNA(List<double> values,double q)
+    { return values.Count==0 ? "NA" : P(values,q).ToString("F1",CultureInfo.InvariantCulture); }
+
+    static void Compare(string hostPath,string viewerPath,string pass)
     {
         var screens=Screen.AllScreens.OrderByDescending(s=>s.Primary).ToArray();
         if(screens.Length!=2 || screens[0].Bounds.IntersectsWith(screens[1].Bounds)) throw new Exception("Need two extended displays.");
         var primary=screens[0].Bounds; var secondary=screens[1].Bounds;
-        var a=Assembly.LoadFrom(Path.GetFullPath(path));
-        var h=a.GetType("DuetDesk.HostEngine",true);
+        bool mixed=!String.Equals(hostPath,viewerPath,StringComparison.OrdinalIgnoreCase);
+        // LoadFile keeps the named assemblies separate when using different releases in
+        // one process. Their optional native payloads resolve next to their own EXEs.
+        var hostRelease=Assembly.LoadFile(Path.GetFullPath(hostPath));
+        var a=mixed ? Assembly.LoadFile(Path.GetFullPath(viewerPath)) : hostRelease;
+        var h=hostRelease.GetType("DuetDesk.HostEngine",true);
         var v=a.GetType("DuetDesk.ViewerSession",true);
         var w=a.GetType("DuetDesk.Wire",true);
         Action<string> log=s=>Console.WriteLine("SESSION "+s);
@@ -503,8 +621,13 @@ internal static class DisplayLatency
                         if(view==null) Thread.Sleep(10);
                     }
                     using(var observer=new Observer(secondary,primary.Size)) {
-                        foreach(var scene in new[]{Scene.Typing,Scene.Scroll,Scene.Stress})
-                            Measure(desktop.Window,view,observer,relay,scene,a.GetName().Version,pass,primary);
+                        PaintedFrames probe=(PaintedFrames)view.Invoke(new Func<PaintedFrames>(()=>
+                            a.GetName().Version>=new Version(1,2) ? new PaintedFrames(view,primary.Size) : null));
+                        try {
+                            var scenes=mixed ? new[]{Scene.Editing,Scene.Scroll} : new[]{Scene.Typing,Scene.Editing,Scene.Scroll,Scene.Stress};
+                            foreach(var scene in scenes)
+                                Measure(desktop.Window,view,observer,probe,relay,scene,a.GetName().Version,pass,primary);
+                        } finally { if(probe!=null) view.Invoke(new MethodInvoker(probe.Dispose)); }
                     }
                 } catch(Exception e) { failure=e; }
                 finally { dispatch.BeginInvoke(new MethodInvoker(Application.ExitThread)); }
@@ -513,6 +636,8 @@ internal static class DisplayLatency
             Application.Run();
             observe.Join();
             if(failure!=null) throw new Exception("Visible-output measurement failed.",failure);
+            if(mixed) Console.WriteLine("MIXED VERSION PASS host={0} viewer={1} checked=key,wheel,two_regions,document",
+                hostRelease.GetName().Version,a.GetName().Version);
         }
     }
 
@@ -524,8 +649,8 @@ internal static class DisplayLatency
             if(Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted" ||
                 Environment.GetEnvironmentVariable("RUNNER_OS")!="Windows" || !Environment.UserInteractive)
                 throw new InvalidOperationException("Run the two-output test on the disposable Windows runner.");
-            if(args.Length!=2) throw new ArgumentException("Expected EXE and pass identifier.");
-            Compare(args[0],args[1]);
+            if(args.Length<2 || args.Length>3) throw new ArgumentException("Expected host EXE, pass identifier and optional distinct viewer EXE.");
+            Compare(args[0],args.Length==3 ? args[2] : args[0],args[1]);
             return 0;
         } catch(Exception e) { Console.Error.WriteLine(e); return 1; }
     }

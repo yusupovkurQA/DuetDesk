@@ -39,7 +39,19 @@ foreach ($order in @('AB','BA')) {
         if ($LASTEXITCODE) { throw "Screen-to-screen latency benchmark failed in pass $order for $app." }
     }
 }
-if ($cases.Count -ne 12) { throw "Expected all 12 latency observations, found $($cases.Count)." }
+if ($cases.Count -ne 16) { throw "Expected all 16 latency observations, found $($cases.Count)." }
+foreach ($case in $cases) {
+    if ($case.mode -in 'typing','editing' -and [version]$case.version -ge [version]'1.2' -and
+        ($case.changes -ne $case.window_paint_samples -or $case.changes -ne $case.observed)) {
+        throw "Missing window/screen samples for $($case.version) $($case.pass) $($case.mode)."
+    }
+}
 $csv = Join-Path $env:RUNNER_TEMP 'DuetDesk-display-latency.csv'
 $cases | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding utf8
 Write-Host "Per-pass measurements in $csv"
+if ($previousVersion -ge [version]'1.3') {
+    & $test $oldExe.FullName mixed_old_host $current.FullName
+    if ($LASTEXITCODE) { throw 'Previous host with current viewer failed.' }
+    & $test $current.FullName mixed_new_host $oldExe.FullName
+    if ($LASTEXITCODE) { throw 'Current host with previous viewer failed.' }
+}
