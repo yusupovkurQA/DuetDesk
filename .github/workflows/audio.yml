@@ -1,0 +1,45 @@
+name: Windows audio verification
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional release tag to test alongside the signed audio device
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  audio:
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the Windows audio device and released payload
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.tag }}
+        run: |
+          $options = @{}
+          if ($env:RELEASE) {
+            if ($env:RELEASE -notmatch '^v\d+\.\d+\.\d+$') { throw 'Invalid release tag' }
+            gh release download $env:RELEASE --repo $env:GITHUB_REPOSITORY --dir $env:RUNNER_TEMP --pattern 'DuetDesk-Setup-x64.msi' --pattern 'SHA256SUMS.txt'
+            if ($LASTEXITCODE) {throw 'Could not download release'}
+            $msi = Join-Path $env:RUNNER_TEMP 'DuetDesk-Setup-x64.msi'
+            $digest = ((Get-Content "$env:RUNNER_TEMP/SHA256SUMS.txt" -Raw).Trim() -split '\s+')[0]
+            if ((Get-FileHash $msi).Hash -ne $digest) {throw 'MSI checksum mismatch'}
+            $dir = Join-Path $env:RUNNER_TEMP 'audio-payload'
+            $proc = Start-Process msiexec.exe -ArgumentList "/a `"$msi`" /qn TARGETDIR=`"$dir`"" -WindowStyle Hidden -Wait -PassThru
+            if ($proc.ExitCode) {throw 'MSI extraction failed'}
+            $exe = Get-ChildItem $dir -Filter 'DuetDesk.exe' -Recurse | Select-Object -First 1
+            if (!$exe -or $exe.VersionInfo.FileVersion -ne ($env:RELEASE.Substring(1) + '.0')) {throw 'Wrong executable version'}
+            $options.CurrentExe = $exe.FullName
+          }
+          ./tests/Test-AudioDevices.ps1 @options
