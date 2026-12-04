@@ -223,4 +223,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI CheckScrollImage(Observer* obj,c
     }
     return S_OK;
 }
+extern "C" __declspec(dllexport) const unsigned char* WINAPI LastFullImage(Observer* obj) noexcept {
+    return obj && obj->fullWidth ? obj->packed.data() : nullptr;
+}
 extern "C" __declspec(dllexport) void WINAPI CloseObserver(Observer* obj) noexcept { delete obj; }

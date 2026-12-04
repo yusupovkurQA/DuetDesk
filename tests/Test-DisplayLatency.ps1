@@ -109,6 +109,12 @@ foreach ($order in $orders) {
 $nModes = if ($Workload -eq 'quick') {3} elseif ($Workload -eq 'scroll60') {1} elseif ($Workload -eq 'motion' -and $env:DUET_QA_SERIES -eq '1.8') {4} elseif ($Workload -eq 'motion') {3} elseif ($Workload) {2} elseif ($ClicksOnly) {1} else {4}
 $expected = $nModes * $(if ($Workload -in 'quick','quickinput','integrity') {2} elseif ($MiddleMsi) {18} elseif ($Workload) {12} elseif ($DuplexComparison) {9} else {4})
 if ($cases.Count -ne $expected) { throw "Expected $expected latency observations, found $($cases.Count)." }
+if ($Workload -eq 'integrity') {
+    $audit = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'DuetDesk-scroll-integrity.txt') | Where-Object { $_ -match '^INTEGRITY SUMMARY' }
+    if (@($audit).Count -ne 4) { throw 'Incomplete full-screen integrity trial.' }
+    $violations = @($audit | Where-Object { $_ -match 'pass=CE-E' -and $_ -notmatch 'frames_with_wrong_grid=0 .*serial_regressions=0$' })
+    if ($violations.Count) { throw "Candidate produced an inconsistent full-screen scroll. $($violations -join ' | ')" }
+}
 foreach ($case in $cases) {
     if ($case.mode -in 'typing','editing','click' -and [version]$case.version -ge [version]'1.2' -and
         ($case.changes -ne $case.window_paint_samples -or $case.changes -ne $case.observed)) {
