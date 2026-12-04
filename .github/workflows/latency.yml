@@ -49,11 +49,9 @@ jobs:
           if ($install.ExitCode) { throw "Extract failed $($install.ExitCode)" }
           $app = (Get-ChildItem -LiteralPath $dir -Filter 'DuetDesk.exe' -Recurse | Select-Object -First 1).FullName
           if (!$app) { throw 'Missing candidate executable.' }
-          $display = Start-Process -FilePath $app -ArgumentList '--prepare-display' -WindowStyle Hidden -PassThru
-          if (!$display.WaitForExit(70000) -or $display.ExitCode) { throw 'Setup of second disposable display failed.' }
           $options = @{}
           if ($env:CLICKS -eq 'true') { $options.ClicksOnly = $true }
-          ./tests/Test-DisplayLatency.ps1 -PreviousMsi $old -CurrentExe $app -DuplexComparison @options
+          ./tests/Test-DisplayLatency.ps1 -PreviousMsi $old -CurrentExe $app -DuplexComparison -PrepareDisplays @options
       - name: Preserve per-event and per-run measurements
         if: always()
         uses: actions/upload-artifact@v4

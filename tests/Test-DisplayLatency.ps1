@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory=$true)][string]$PreviousMsi,
     [Parameter(Mandatory=$true)][string]$CurrentExe,
     [switch]$DuplexComparison,
-    [switch]$ClicksOnly
+    [switch]$ClicksOnly,
+    [switch]$PrepareDisplays
 )
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
@@ -21,6 +22,10 @@ if (!(Test-Path -LiteralPath $manifest)) { $manifest = Join-Path (Split-Path -Pa
 & $compiler /nologo /target:exe /platform:x64 /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll "/win32manifest:$manifest" "/out:$test" "$PSScriptRoot\DisplayLatency.cs"
 if ($LASTEXITCODE) { throw 'Could not compile pixel observation benchmark.' }
 $current = Get-Item -LiteralPath $CurrentExe
+if ($PrepareDisplays) {
+    & $test $current.FullName --prepare-fixture
+    if ($LASTEXITCODE) { throw 'Could not provide two extended Windows surfaces.' }
+}
 $previousVersion = [version]$oldExe.VersionInfo.FileVersion
 $currentVersion = [version]$current.VersionInfo.FileVersion
 if ($previousVersion -ge $currentVersion) { throw "Expected an older baseline, found $previousVersion and $currentVersion." }

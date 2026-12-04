@@ -802,6 +802,25 @@ internal static class DisplayLatency
             if(Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted" ||
                 Environment.GetEnvironmentVariable("RUNNER_OS")!="Windows" || !Environment.UserInteractive)
                 throw new InvalidOperationException("Run the two-output test on the disposable Windows runner.");
+            if(args.Length==2 && args[1]=="--prepare-fixture") {
+                // In the disposable VM call the application's display provisioner directly so
+                // CI can record errors that the end-user command otherwise shows in a modal dialog.
+                var provision=Assembly.LoadFile(Path.GetFullPath(args[0])).GetType("DuetDesk.VirtualDisplay",true);
+                string cache=(string)provision.GetProperty("Store",Static).GetValue(null,null);
+                Directory.CreateDirectory(cache);
+                for(int attempt=0;;attempt++) {
+                    try {
+                        provision.GetMethod("Prepare",Static).Invoke(null,new object[]{cache});
+                        break;
+                    } catch(TargetInvocationException ex) {
+                        Console.Error.WriteLine("Display setup attempt "+(attempt+1)+": "+ex.InnerException);
+                        if(attempt==1) throw;
+                        Thread.Sleep(1500);
+                    }
+                }
+                Console.WriteLine("DISPLAYS "+String.Join(", ",Screen.AllScreens.Select(x=>x.DeviceName+" "+x.Bounds)));
+                return 0;
+            }
             if(args.Length<2 || args.Length>3) throw new ArgumentException("Expected host EXE, pass identifier and optional distinct viewer EXE.");
             bool clicks=args.Length==3 && (args[2]=="--click" || args[2]=="--duplex-click");
             bool duplex=args.Length==3 && (args[2]=="--duplex" || args[2]=="--duplex-click");
