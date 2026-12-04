@@ -26,7 +26,7 @@ internal static class DisplayLatency
     const BindingFlags Instance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
     const BindingFlags Static = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
     const int Changes = 100, Calibration = 244, DocumentRow = 28;
-    enum Scene { Typing, Editing, Scroll, Stress, Click }
+    enum Scene { Typing, Editing, Scroll, Stress, Click, Redraw }
     static bool IsKey(Scene scene) { return scene==Scene.Typing || scene==Scene.Editing; }
     static long Now { get { return Stopwatch.GetTimestamp(); } }
     static double Ms(long ticks) { return ticks * 1000.0 / Stopwatch.Frequency; }
@@ -330,6 +330,7 @@ internal static class DisplayLatency
     sealed class Source : Form
     {
         readonly Bitmap document, noise;
+        readonly Bitmap[] pages=new Bitmap[7];
         readonly Font font = new Font("Consolas", 13, FontStyle.Regular, GraphicsUnit.Pixel);
         Scene scene;
         int sequence, offset;
@@ -362,6 +363,19 @@ internal static class DisplayLatency
                         g.FillRectangle(right,Width-56,y+3,32,DocumentRow-6);
                     }
                 }
+            }
+            // Independent, richly colored full-screen pages with fine text. Successive images
+            // have no shared translation, unlike the historical high-texture scrolling scene.
+            for(int i=0;i<pages.Length;i++) {
+                pages[i]=new Bitmap(Width,Height,PixelFormat.Format24bppRgb);
+                var random=new Random(874+i);
+                using(var g=Graphics.FromImage(pages[i]))
+                    for(int y=0;y<Height;y+=36)
+                        for(int x=0;x<Width;x+=117) {
+                            using(var fill=new SolidBrush(Color.FromArgb(random.Next(32,220),random.Next(32,220),random.Next(32,220))))
+                                g.FillRectangle(fill,x,y,117,36);
+                            g.DrawString(random.Next(10000000).ToString(),font,Brushes.Black,x+3,y+8);
+                        }
             }
             noise = new Bitmap(Width, Height + 64, PixelFormat.Format24bppRgb);
             var data = noise.LockBits(new Rectangle(Point.Empty, noise.Size), ImageLockMode.WriteOnly, noise.PixelFormat);
@@ -426,7 +440,7 @@ internal static class DisplayLatency
         protected override void OnPaint(PaintEventArgs e)
         {
             var clip = e.ClipRectangle;
-            var bitmap = scene == Scene.Stress ? noise : document;
+            var bitmap = scene==Scene.Redraw ? pages[sequence%pages.Length] : scene==Scene.Stress ? noise : document;
             e.Graphics.DrawImage(bitmap,clip,new Rectangle(clip.X,clip.Y+offset,clip.Width,clip.Height),GraphicsUnit.Pixel);
             var r = Marker(ClientSize);
             if (IsKey(scene)) {
@@ -435,6 +449,13 @@ internal static class DisplayLatency
             }
             if(scene==Scene.Click)
                 ControlPaint.DrawButton(e.Graphics,Rectangle.Inflate(r,4,4),ButtonState.Normal);
+            if(scene==Scene.Redraw) {
+                using(var left=new SolidBrush(Colors[RowColor(sequence,false)]))
+                using(var right=new SolidBrush(Colors[RowColor(sequence,true)])) {
+                    e.Graphics.FillRectangle(left,24,r.Top,32,r.Height);
+                    e.Graphics.FillRectangle(right,Width-56,r.Top,32,r.Height);
+                }
+            }
             DrawMarker(e.Graphics,r);
             if(scene==Scene.Editing) DrawMarker(e.Graphics,Footer(ClientSize));
         }
@@ -447,7 +468,7 @@ internal static class DisplayLatency
         }
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { document.Dispose(); noise.Dispose(); font.Dispose(); }
+            if (disposing) { document.Dispose(); noise.Dispose(); foreach(var page in pages) page.Dispose(); font.Dispose(); }
             base.Dispose(disposing);
         }
     }
@@ -500,7 +521,7 @@ internal static class DisplayLatency
             Color actual=Pixel(x), expected=Colors[RowColor(row,right)];
             return Math.Abs(actual.R-expected.R)<48 && Math.Abs(actual.G-expected.G)<48 && Math.Abs(actual.B-expected.B)<48;
         }
-        internal int Frame(bool document, out bool coherent)
+        internal int Frame(Scene scene, out bool coherent)
         {
             if(capture!=IntPtr.Zero) {
                 int skipped; long time;
@@ -515,14 +536,14 @@ internal static class DisplayLatency
             } else {
                 Sample(ProbeY(source.Height)); Timestamp=Now;
             }
-            return Decode(document,out coherent);
+            return Decode(scene,out coherent);
         }
-        internal int Decode(bool document, out bool coherent)
+        internal int Decode(Scene scene, out bool coherent)
         {
             int y=ProbeY(source.Height);
             int result=ReadMarker(Marker(source));
-            int row=y/DocumentRow+(result==Calibration ? 0 : result);
-            coherent=result>=0 && (!document || (Cell(40,row,false) && Cell(source.Width-40,row,true)));
+            int row=scene==Scene.Redraw ? result : y/DocumentRow+(result==Calibration ? 0 : result);
+            coherent=result>=0 && ((scene!=Scene.Scroll && scene!=Scene.Redraw) || (Cell(40,row,false) && Cell(source.Width-40,row,true)));
             return result;
         }
         internal int FooterFrame()
@@ -566,6 +587,27 @@ internal static class DisplayLatency
                         error+=Math.Abs(a.R-b.R)+Math.Abs(a.G-b.G)+Math.Abs(a.B-b.B);
                     }
                 return (double)error/(3*sample.Width*sample.Height);
+            }
+        }
+        internal string NativeRgbError(Rectangle primary)
+        {
+            if(primary.Size!=dest.Size) return "NA"; // no interpolation on unequal viewports
+            byte[] baseline=NativeRgb(primary),output=NativeRgb(dest);
+            long error=0;
+            for(int i=0;i<baseline.Length;i++) error+=Math.Abs((int)baseline[i]-output[i]);
+            return (error/(double)baseline.Length).ToString("F4",CultureInfo.InvariantCulture);
+        }
+        static byte[] NativeRgb(Rectangle area)
+        {
+            using(var bitmap=new Bitmap(area.Width,area.Height,PixelFormat.Format24bppRgb)) {
+                using(var g=Graphics.FromImage(bitmap)) g.CopyFromScreen(area.Location,Point.Empty,area.Size);
+                var bits=bitmap.LockBits(new Rectangle(Point.Empty,area.Size),ImageLockMode.ReadOnly,bitmap.PixelFormat);
+                try {
+                    byte[] pixels=new byte[area.Width*area.Height*3];
+                    for(int y=0;y<area.Height;y++)
+                        Marshal.Copy(IntPtr.Add(bits.Scan0,y*bits.Stride),pixels,y*area.Width*3,area.Width*3);
+                    return pixels;
+                } finally { bitmap.UnlockBits(bits); }
             }
         }
         static Bitmap Snapshot(Rectangle area,Size sample)
@@ -620,7 +662,7 @@ internal static class DisplayLatency
         source.Invoke(new MethodInvoker(delegate { source.Reset(scene); }));
         long start=Now;
         bool coherent;
-        while(observer.Frame(scene==Scene.Scroll,out coherent)!=Calibration || !coherent ||
+        while(observer.Frame(scene,out coherent)!=Calibration || !coherent ||
             (scene==Scene.Editing && observer.FooterFrame()!=Calibration) || GetForegroundWindow()!=source.Handle) {
             if(Now-start>Ticks(15000)) throw new TimeoutException("Test source did not receive focus or its calibration marker did not reach the viewer: "+scene);
             Thread.Sleep(5);
@@ -678,7 +720,8 @@ internal static class DisplayLatency
             }
         }
         bool verifyPaint=keys && probe!=null;
-        if(verifyPaint) view.Invoke(new MethodInvoker(delegate { probe.Begin(scene,painted); }));
+        bool trackPaint=probe!=null && (keys || Environment.GetEnvironmentVariable("DUET_QA_HIGH_RESOLUTION")=="1");
+        if(trackPaint) view.Invoke(new MethodInvoker(delegate { probe.Begin(scene,painted); }));
         long bytes=Interlocked.Read(ref relay.VideoBytes), origin=Now;
         Exception driverFailure=null;
         var sender=new Thread(delegate() {
@@ -697,7 +740,7 @@ internal static class DisplayLatency
                         }
                     }
                     int frame=i;
-                    if(scene==Scene.Stress) {
+                    if(scene==Scene.Stress || scene==Scene.Redraw) {
                         source.Invoke(new MethodInvoker(delegate {
                             Interlocked.Exchange(ref issued[frame],Now);
                             source.Change(frame);
@@ -721,7 +764,7 @@ internal static class DisplayLatency
             while(Volatile.Read(ref seen)<count) {
                 if(Volatile.Read(ref driverFailure)!=null) throw new IOException("The input driver failed.",driverFailure);
                 bool coherent;
-                int frame=observer.Frame(scene==Scene.Scroll,out coherent);
+                int frame=observer.Frame(scene,out coherent);
                 long sampled=observer.Timestamp, polled=Now;
                 gaps.Add(Ms(polled-lastSample)); lastSample=polled;
                 if(frame>=1 && frame<=count && Interlocked.Read(ref issued[frame])!=0) {
@@ -747,7 +790,7 @@ internal static class DisplayLatency
             }
         } finally {
             Volatile.Write(ref stop,1); sender.Join(2000);
-            if(verifyPaint) view.Invoke(new MethodInvoker(delegate { probe.Times=null; }));
+            if(trackPaint) view.Invoke(new MethodInvoker(delegate { probe.Times=null; }));
         }
         long scenarioBytes=Interlocked.Read(ref relay.VideoBytes)-bytes;
         if(lat.Count<3 || source.Received.Take(count+1).Count(t=>t!=0)!=count) throw new IOException("Missing benchmark events in "+scene);
@@ -783,6 +826,14 @@ internal static class DisplayLatency
             remotePaint.Add(Ms(painted[i]-sourceDrawn));
             readback.Add(Ms(sampledAt[i]-painted[i]));
         }
+        if(trackPaint) {
+            long last=0;
+            for(int i=1;i<=count;i++) if(painted[i]>=issued[i]) {
+                Console.WriteLine("PAINT SAMPLE version={0} pass={1} mode={2} elapsed_ms={3:F3}",version,pass,scene.ToString().ToLowerInvariant(),Ms(painted[i]-issued[i]));
+                if(last>0) Console.WriteLine("PAINTGAP SAMPLE version={0} pass={1} mode={2} elapsed_ms={3:F3}",version,pass,scene.ToString().ToLowerInvariant(),Ms(painted[i]-last));
+                last=painted[i];
+            }
+        }
         foreach(double sample in lat) Console.WriteLine("PIXEL SAMPLE version={0} pass={1} mode={2} elapsed_ms={3:F3}",
             version,pass,scene.ToString().ToLowerInvariant(),sample);
         Console.WriteLine("DISPLAY LATENCY version={0} pass={1} mode={2} link_mbit=30 source={3}x{4} changes={5} observed={6} " +
@@ -791,13 +842,13 @@ internal static class DisplayLatency
             "issue_interval_p50_ms={15:F1} issue_interval_p95_ms={16:F1} downstream_bytes={17} incoherent_reads={18} " +
             "sampled_age_p95_ms={19} final_grid_cells={20} elapsed_ms={21:F1} final_image_mean_rgb_error={22} "+
             "window_paint_samples={23} key_to_window_paint_p50_ms={24} key_to_window_paint_p95_ms={25} "+
-            "source_redraw_p50_ms={26} source_draw_to_viewer_paint_p50_ms={27} viewer_paint_to_screen_read_p50_ms={28} observer={29} frame_gap_p95_ms={30} observer_dropped={31} settled_1500ms_mean_rgb_error={32}",
+            "source_redraw_p50_ms={26} source_draw_to_viewer_paint_p50_ms={27} viewer_paint_to_screen_read_p50_ms={28} observer={29} frame_gap_p95_ms={30} observer_dropped={31} settled_1500ms_mean_rgb_error={32} settled_native_rgb_error={33}",
             version,pass,scene.ToString().ToLowerInvariant(),bounds.Width,bounds.Height,count,lat.Count,P(lat,.5),P(lat,.95),lat.Last(),
             P(upstream,.5),P(upstream,.95),P(downstream,.5),P(downstream,.95),P(gaps,.95),P(spacing,.5),P(spacing,.95),
             scenarioBytes,mismatch,ages.Count==0 ? "NA" : P(ages,.95).ToString("F1"),
             scene==Scene.Scroll ? 2*((bounds.Height+DocumentRow-1-DocumentRow/2)/DocumentRow) : 0,Ms(lastSample-origin),error.ToString("F2"),
             keyPaint.Count,PercentileOrNA(keyPaint,.5),PercentileOrNA(keyPaint,.95),PercentileOrNA(localPaint,.5),
-            PercentileOrNA(remotePaint,.5),PercentileOrNA(readback,.5),observer.Method,PercentileOrNA(intervals,.95),observer.Skipped-oldSkipped,settledError.ToString("F3"));
+            PercentileOrNA(remotePaint,.5),PercentileOrNA(readback,.5),observer.Method,PercentileOrNA(intervals,.95),observer.Skipped-oldSkipped,settledError.ToString("F3"),observer.NativeRgbError(bounds));
         if(scene==Scene.Typing) Console.WriteLine("TYPING LATENCY version={0} pass={1} link_mbit=30 samples={2} key_to_pixels_p50_ms={3:F1} key_to_pixels_p95_ms={4:F1}",version,pass,count,P(lat,.5),P(lat,.95));
     }
 
@@ -855,7 +906,7 @@ internal static class DisplayLatency
                             a.GetName().Version>=new Version(1,2) ? new PaintedFrames(view,primary.Size) : null));
                         try {
                             string workload=Environment.GetEnvironmentVariable("DUET_QA_SCENES");
-                            var scenes=workload=="motion" ? new[]{Scene.Scroll,Scene.Stress} :
+                            var scenes=workload=="motion" ? new[]{Scene.Scroll,Scene.Stress,Scene.Redraw} :
                                 workload=="input" ? new[]{Scene.Typing,Scene.Click} : clicksOnly ? new[]{Scene.Click} : mixed ? new[]{Scene.Editing,Scene.Scroll} : new[]{Scene.Typing,Scene.Editing,Scene.Scroll,Scene.Stress};
                             if(audio!=null) audio.Wait();
                             foreach(var scene in scenes) {

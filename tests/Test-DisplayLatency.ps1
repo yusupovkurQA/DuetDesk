@@ -68,7 +68,7 @@ foreach ($order in $orders) {
         if ($ClicksOnly) { $arguments += $(if ($slot -eq 'C') {'--duplex-click'} else {'--click'}) }
         elseif ($slot -in 'C','E','F') { $arguments += '--duplex' }
         & $test @arguments | ForEach-Object {
-            if ($_ -match '^(PIXEL|CADENCE|AGE) SAMPLE ') {
+            if ($_ -match '^(PIXEL|CADENCE|AGE|PAINT|PAINTGAP) SAMPLE ') {
                 $metric = $matches[1]
                 if ($_ -notmatch 'version=(\S+) pass=(\S+) mode=(\S+) elapsed_ms=([0-9.]+)$') { throw 'Malformed pixel sample.' }
                 $samples.Add([pscustomobject]@{Metric=$metric; Version=$matches[1]; Pass=$matches[2]; Configuration=$slot; Mode=$matches[3];
@@ -83,7 +83,7 @@ foreach ($order in $orders) {
         if ($LASTEXITCODE) { throw "Screen-to-screen latency benchmark failed in pass $order for $app." }
     }
 }
-$nModes = if ($Workload) {2} elseif ($ClicksOnly) {1} else {4}
+$nModes = if ($Workload -eq 'motion') {3} elseif ($Workload) {2} elseif ($ClicksOnly) {1} else {4}
 $expected = $nModes * $(if ($MiddleMsi) {18} elseif ($Workload) {12} elseif ($DuplexComparison) {9} else {4})
 if ($cases.Count -ne $expected) { throw "Expected $expected latency observations, found $($cases.Count)." }
 foreach ($case in $cases) {
