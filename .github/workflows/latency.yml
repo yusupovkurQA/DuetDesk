@@ -88,7 +88,8 @@ jobs:
             Write-Host "MSI $tag $expected"
             return $msi
           }
-          $old = Fetch 'v1.5.0' '91186BC3A4BCE52DEED81D1EDE3AEDE2CB1ECCD21E20F297F678E17A4B89854C'
+          $is18 = [version]($env:RELEASE.Substring(1)) -ge [version]'1.8.0'
+          $old = if ($is18) { Fetch 'v1.6.0' '49EA1A2A7728A7CE2447A791E8CB6F15A3FF786F8ED6E3F4C2903010494FF038' } else { Fetch 'v1.5.0' '91186BC3A4BCE52DEED81D1EDE3AEDE2CB1ECCD21E20F297F678E17A4B89854C' }
           $candidate = Fetch $env:RELEASE $env:EXPECTED
           $dir = Join-Path $env:RUNNER_TEMP 'current'
           $install = Start-Process msiexec.exe -ArgumentList "/a `"$candidate`" /qn TARGETDIR=`"$dir`"" -WindowStyle Hidden -PassThru -Wait
@@ -97,7 +98,9 @@ jobs:
           if (!$app) { throw 'Missing candidate executable.' }
           $options = @{}
           if ($env:WORKLOAD -in 'motion','input','source','quick','scroll60') { $options.Workload = $env:WORKLOAD }
-          if ($env:RELEASE -ne 'v1.6.0' -and $options.Workload) {
+          if ($is18) {
+            $options.MiddleMsi = Fetch 'v1.7.0' '2CF86051B51727484E32CE08075A91B3F718849616380F8EF727FF9177C0659A'
+          } elseif ($env:RELEASE -ne 'v1.6.0' -and $options.Workload) {
             $options.MiddleMsi = Fetch 'v1.6.0' '49EA1A2A7728A7CE2447A791E8CB6F15A3FF786F8ED6E3F4C2903010494FF038'
           }
           if ($env:CLICKS -eq 'true') { $options.ClicksOnly = $true }

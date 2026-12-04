@@ -25,7 +25,7 @@ internal static class DisplayLatency
 {
     const BindingFlags Instance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
     const BindingFlags Static = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
-    const int Changes = 100, Calibration = 244, DocumentRow = 28;
+    const int Changes = 100, MaxChanges = 200, Calibration = 244, DocumentRow = 28;
     enum Scene { Typing, Editing, Scroll, Stress, Click, Redraw }
     static bool IsKey(Scene scene) { return scene==Scene.Typing || scene==Scene.Editing; }
     static long Now { get { return Stopwatch.GetTimestamp(); } }
@@ -339,8 +339,8 @@ internal static class DisplayLatency
         Scene scene;
         int sequence, offset;
         string typed = "";
-        internal readonly long[] Received = new long[Changes + 1];
-        internal readonly long[] Drawn = new long[Changes + 1];
+        internal readonly long[] Received = new long[MaxChanges + 1];
+        internal readonly long[] Drawn = new long[MaxChanges + 1];
         internal Source(Rectangle location)
         {
             AutoScaleMode = AutoScaleMode.None;
@@ -349,7 +349,7 @@ internal static class DisplayLatency
             TopMost = true;
             Bounds = location;
             DoubleBuffered = true;
-            document = new Bitmap(Width, Height + (Changes + 1) * DocumentRow, PixelFormat.Format24bppRgb);
+            document = new Bitmap(Width, Height + (MaxChanges + 1) * DocumentRow, PixelFormat.Format24bppRgb);
             using (var g = Graphics.FromImage(document)) {
                 g.Clear(Color.White);
                 for (int row = 0; row * DocumentRow < document.Height; row++) {
@@ -604,14 +604,14 @@ internal static class DisplayLatency
                 return (double)error/(3*sample.Width*sample.Height);
             }
         }
-        internal string NativeRgbError(Rectangle primary,Version version,string pass,Scene scene)
+        internal string NativeRgbError(Rectangle primary,Version version,string pass,string mode)
         {
             if(primary.Size!=dest.Size) return "NA"; // no interpolation on unequal viewports
             string prefix=null;
             string folder=Environment.GetEnvironmentVariable("DUET_QA_SCREENSHOTS");
             if(folder!=null && (pass=="ABCDEF-C" || pass=="ABCDEF-E" || pass=="ABCDEF-F")) {
                 Directory.CreateDirectory(folder);
-                prefix=Path.Combine(folder,version+"-"+pass+"-"+scene);
+                prefix=Path.Combine(folder,version+"-"+pass+"-"+mode);
             }
             byte[] baseline=NativeRgb(primary,prefix==null ? null : prefix+"-source.png");
             byte[] output=NativeRgb(dest,prefix==null ? null : prefix+"-viewer.png");
@@ -718,11 +718,12 @@ internal static class DisplayLatency
         }
     }
 
-    static void Measure(Source source, Form view, Observer observer, PaintedFrames probe, Relay relay, Scene scene, Version version, string pass, Rectangle bounds)
+    static void Measure(Source source, Form view, Observer observer, PaintedFrames probe, Relay relay, Scene scene, Version version, string pass, Rectangle bounds,int rate=30)
     {
+        string mode=scene.ToString().ToLowerInvariant()+(rate==60 ? "60" : "");
         Calibrate(source,observer,scene);
         bool keys=IsKey(scene) || scene==Scene.Click;
-        int count=keys ? 32 : Changes;
+        int count=keys ? 32 : (rate==60 ? MaxChanges : Changes);
         long[] issued=new long[count+1], painted=new long[count+1], sampledAt=new long[count+1];
         var lat=new List<double>(); var upstream=new List<double>(); var downstream=new List<double>();
         var ages=new List<double>(); var gaps=new List<double>(); var spacing=new List<double>();
@@ -759,7 +760,8 @@ internal static class DisplayLatency
                             pacing.Until(Now+Ticks(150+(i*7)%29));
                         } else {
                             // Maintain 30 Hz without emitting compressed catch-up bursts after a stalled UI.
-                            pacing.Until(Math.Max(origin+Ticks((i-1)*33),Interlocked.Read(ref issued[i-1])+Ticks(28)));
+                            long period=rate==60 ? Stopwatch.Frequency/60 : Ticks(33);
+                            pacing.Until(Math.Max(origin+(i-1)*period,Interlocked.Read(ref issued[i-1])+Ticks(rate==60 ? 14 : 28)));
                         }
                     }
                     int frame=i;
@@ -833,9 +835,9 @@ internal static class DisplayLatency
             }
         }
         foreach(double interval in intervals) Console.WriteLine("CADENCE SAMPLE version={0} pass={1} mode={2} elapsed_ms={3:F3}",
-            version,pass,scene.ToString().ToLowerInvariant(),interval);
+            version,pass,mode,interval);
         foreach(double age in ages) Console.WriteLine("AGE SAMPLE version={0} pass={1} mode={2} elapsed_ms={3:F3}",
-            version,pass,scene.ToString().ToLowerInvariant(),age);
+            version,pass,mode,age);
         if(!keys && ages.Count==0) throw new IOException("Missing continuous activity samples.");
         for(int i=2;i<=count;i++) spacing.Add(Ms(issued[i]-issued[i-1]));
         var keyPaint=new List<double>(); var localPaint=new List<double>();
@@ -854,31 +856,36 @@ internal static class DisplayLatency
             var names=new[]{"HANDLER","SOURCEPAINT","REMOTEVIEW","COMPOSITE"};
             for(int stage=0;stage<stages.Length;stage++) foreach(double elapsed in stages[stage])
                 Console.WriteLine("{0} SAMPLE version={1} pass={2} mode={3} elapsed_ms={4:F3}",
-                    names[stage],version,pass,scene.ToString().ToLowerInvariant(),elapsed);
+                    names[stage],version,pass,mode,elapsed);
         }
         if(trackPaint) {
             long last=0;
             for(int i=1;i<=count;i++) if(painted[i]>=issued[i]) {
-                Console.WriteLine("PAINT SAMPLE version={0} pass={1} mode={2} elapsed_ms={3:F3}",version,pass,scene.ToString().ToLowerInvariant(),Ms(painted[i]-issued[i]));
-                if(last>0) Console.WriteLine("PAINTGAP SAMPLE version={0} pass={1} mode={2} elapsed_ms={3:F3}",version,pass,scene.ToString().ToLowerInvariant(),Ms(painted[i]-last));
+                Console.WriteLine("PAINT SAMPLE version={0} pass={1} mode={2} elapsed_ms={3:F3}",version,pass,mode,Ms(painted[i]-issued[i]));
+                if(last>0) Console.WriteLine("PAINTGAP SAMPLE version={0} pass={1} mode={2} elapsed_ms={3:F3}",version,pass,mode,Ms(painted[i]-last));
                 last=painted[i];
             }
         }
         foreach(double sample in lat) Console.WriteLine("PIXEL SAMPLE version={0} pass={1} mode={2} elapsed_ms={3:F3}",
-            version,pass,scene.ToString().ToLowerInvariant(),sample);
+            version,pass,mode,sample);
+        bool directComposition=(bool)view.Invoke(new Func<bool>(delegate {
+            var canvas=view.GetType().GetField("canvas",Instance).GetValue(view);
+            var active=canvas.GetType().GetProperty("HasPresenter",Instance);
+            return active!=null && (bool)active.GetValue(canvas,null);
+        }));
         Console.WriteLine("DISPLAY LATENCY version={0} pass={1} mode={2} link_mbit=30 source={3}x{4} changes={5} observed={6} " +
             "presented_p50_ms={7:F1} presented_p95_ms={8:F1} final_ms={9:F1} source_handler_p50_ms={10:F1} source_handler_p95_ms={11:F1} " +
             "handler_to_pixels_p50_ms={12:F1} handler_to_pixels_p95_ms={13:F1} observer_interval_p95_ms={14:F1} " +
             "issue_interval_p50_ms={15:F1} issue_interval_p95_ms={16:F1} downstream_bytes={17} incoherent_reads={18} " +
             "sampled_age_p95_ms={19} final_grid_cells={20} elapsed_ms={21:F1} final_image_mean_rgb_error={22} "+
             "window_paint_samples={23} key_to_window_paint_p50_ms={24} key_to_window_paint_p95_ms={25} "+
-            "source_redraw_p50_ms={26} source_draw_to_viewer_paint_p50_ms={27} viewer_paint_to_screen_read_p50_ms={28} observer={29} frame_gap_p95_ms={30} observer_dropped={31} settled_1500ms_mean_rgb_error={32} settled_native_rgb_error={33}",
-            version,pass,scene.ToString().ToLowerInvariant(),bounds.Width,bounds.Height,count,lat.Count,P(lat,.5),P(lat,.95),lat.Last(),
+            "source_redraw_p50_ms={26} source_draw_to_viewer_paint_p50_ms={27} viewer_paint_to_screen_read_p50_ms={28} observer={29} frame_gap_p95_ms={30} observer_dropped={31} settled_1500ms_mean_rgb_error={32} settled_native_rgb_error={33} direct_composition={34} target_hz={35}",
+            version,pass,mode,bounds.Width,bounds.Height,count,lat.Count,P(lat,.5),P(lat,.95),lat.Last(),
             P(upstream,.5),P(upstream,.95),P(downstream,.5),P(downstream,.95),P(gaps,.95),P(spacing,.5),P(spacing,.95),
             scenarioBytes,mismatch,ages.Count==0 ? "NA" : P(ages,.95).ToString("F1"),
             scene==Scene.Scroll ? 2*((bounds.Height+DocumentRow-1-DocumentRow/2)/DocumentRow) : 0,Ms(lastSample-origin),error.ToString("F2"),
             keyPaint.Count,PercentileOrNA(keyPaint,.5),PercentileOrNA(keyPaint,.95),PercentileOrNA(localPaint,.5),
-            PercentileOrNA(remotePaint,.5),PercentileOrNA(readback,.5),observer.Method,PercentileOrNA(intervals,.95),observer.Skipped-oldSkipped,settledError.ToString("F3"),observer.NativeRgbError(bounds,version,pass,scene));
+            PercentileOrNA(remotePaint,.5),PercentileOrNA(readback,.5),observer.Method,PercentileOrNA(intervals,.95),observer.Skipped-oldSkipped,settledError.ToString("F3"),observer.NativeRgbError(bounds,version,pass,rate==60 ? "Scroll60" : scene.ToString()),directComposition,keys ? "discrete" : rate.ToString());
         if(scene==Scene.Typing) Console.WriteLine("TYPING LATENCY version={0} pass={1} link_mbit=30 samples={2} key_to_pixels_p50_ms={3:F1} key_to_pixels_p95_ms={4:F1}",version,pass,count,P(lat,.5),P(lat,.95));
     }
 
@@ -936,14 +943,20 @@ internal static class DisplayLatency
                             a.GetName().Version>=new Version(1,2) ? new PaintedFrames(view,primary.Size) : null));
                         try {
                             string workload=Environment.GetEnvironmentVariable("DUET_QA_SCENES");
-                            var scenes=workload=="motion" ? new[]{Scene.Scroll,Scene.Stress,Scene.Redraw} :
+                            bool v18=Environment.GetEnvironmentVariable("DUET_QA_SERIES")=="1.8";
+                            var scenes=workload=="quick" ? new[]{Scene.Scroll,Scene.Scroll,Scene.Redraw} :
+                                workload=="scroll60" ? new[]{Scene.Scroll} :
+                                workload=="motion" && v18 ? new[]{Scene.Scroll,Scene.Scroll,Scene.Stress,Scene.Redraw} :
+                                workload=="motion" ? new[]{Scene.Scroll,Scene.Stress,Scene.Redraw} :
                                 workload=="input" ? new[]{Scene.Typing,Scene.Click} : clicksOnly ? new[]{Scene.Click} : mixed ? new[]{Scene.Editing,Scene.Scroll} : new[]{Scene.Typing,Scene.Editing,Scene.Scroll,Scene.Stress};
                             if(audio!=null) audio.Wait();
+                            int scrollCount=0;
                             foreach(var scene in scenes) {
+                                int rate=scene==Scene.Scroll && (++scrollCount==2 || workload=="scroll60") ? 60 : 30;
                                 int stereo=audio!=null ? Volatile.Read(ref audio.Received[0]) : 0;
                                 int mic=audio!=null ? Volatile.Read(ref audio.Received[1]) : 0;
                                 long begun=Now;
-                                Measure(desktop.Window,view,observer,probe,relay,scene,a.GetName().Version,pass,primary);
+                                Measure(desktop.Window,view,observer,probe,relay,scene,a.GetName().Version,pass,primary,rate);
                                 if(audio!=null) {
                                     double elapsed=Ms(Now-begun)/1000d;
                                     stereo=Volatile.Read(ref audio.Received[0])-stereo;
