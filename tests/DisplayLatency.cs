@@ -691,7 +691,7 @@ internal static class DisplayLatency
             for(int i=0;i<baseline.Length;i++) error+=Math.Abs((int)baseline[i]-output[i]);
             return (error/(double)baseline.Length).ToString("F4",CultureInfo.InvariantCulture);
         }
-        static byte[] NativeRgb(Rectangle area,string png)
+        internal static byte[] NativeRgb(Rectangle area,string png)
         {
             using(var bitmap=new Bitmap(area.Width,area.Height,PixelFormat.Format24bppRgb)) {
                 using(var g=Graphics.FromImage(bitmap)) g.CopyFromScreen(area.Location,Point.Empty,area.Size);
@@ -1043,6 +1043,53 @@ internal static class DisplayLatency
     static string PercentileOrNA(List<double> values,double q)
     { return values.Count==0 ? "NA" : P(values,q).ToString("F1",CultureInfo.InvariantCulture); }
 
+    static void CheckHint(Source source,Form view,Observer observer,Rectangle secondary)
+    {
+        Calibrate(source,observer,Scene.Scroll);
+        Func<bool[]> state=()=> (bool[])view.Invoke(new Func<bool[]>(delegate {
+            var hint=(Control)view.GetType().GetField("hintControl",Instance).GetValue(view);
+            var canvas=view.GetType().GetField("canvas",Instance).GetValue(view);
+            var property=canvas==null ? null : canvas.GetType().GetProperty("HasPresenter",Instance);
+            return new[]{hint.Visible,property!=null && (bool)property.GetValue(canvas,null)};
+        }));
+        var initial=state();
+        Console.WriteLine("HINT calibrated_visible={0} calibrated_presenter={1}",initial[0],initial[1]);
+        var hintRect=(Rectangle)view.Invoke(new Func<Rectangle>(delegate {
+            return ((Control)view.GetType().GetField("hintControl",Instance).GetValue(view)).Bounds;
+        }));
+        view.Invoke(new MethodInvoker(delegate {
+            view.GetType().GetMethod("OnMouseMove",Instance).Invoke(view,new object[]{new MouseEventArgs(MouseButtons.None,0,view.ClientSize.Width/2,1,0)});
+        }));
+        long start=Now;
+        while(true) {
+            var s=state(); if(s[0] && s[1]) break;
+            if(Now-start>Ticks(1500)) throw new IOException("Child hint and GPU presentation did not become active together.");
+            Thread.Sleep(10);
+        }
+        Thread.Sleep(100);
+        string folder=Environment.GetEnvironmentVariable("DUET_QA_SCREENSHOTS");
+        Directory.CreateDirectory(folder);
+        var shown=Observer.NativeRgb(secondary,Path.Combine(folder,"hint-shown.png"));
+        while(state()[0]) {
+            if(Now-start>Ticks(4800)) throw new IOException("Hover hint did not hide on its timer.");
+            Thread.Sleep(15);
+        }
+        double duration=Ms(Now-start);
+        Thread.Sleep(150);
+        var hidden=Observer.NativeRgb(secondary,Path.Combine(folder,"hint-hidden.png"));
+        int inside=0,outside=0;
+        for(int y=0;y<secondary.Height;y++) for(int x=0;x<secondary.Width;x++) {
+            int i=(y*secondary.Width+x)*3;
+            if(shown[i]==hidden[i] && shown[i+1]==hidden[i+1] && shown[i+2]==hidden[i+2]) continue;
+            if(hintRect.Contains(x,y)) inside++; else outside++;
+        }
+        var end=state();
+        Console.WriteLine("HINT visible_to_hidden_ms={0:F1} diff_inside={1} diff_outside={2} hint={3} hidden_presenter={4}",
+            duration,inside,outside,hintRect,end[1]);
+        if(inside<hintRect.Width*hintRect.Height/2 || outside!=0 || !end[1])
+            throw new IOException("Hint visibility or surrounding GPU desktop content was incorrect.");
+    }
+
     static void Compare(string hostPath,string viewerPath,string pass,bool duplex,bool clicksOnly)
     {
         var screens=Screen.AllScreens.OrderByDescending(s=>s.Primary).ToArray();
@@ -1098,13 +1145,14 @@ internal static class DisplayLatency
                             a.GetName().Version>=new Version(1,2) ? new PaintedFrames(view,primary.Size) : null));
                         try {
                             bool v18=Environment.GetEnvironmentVariable("DUET_QA_SERIES")=="1.8";
-                            var scenes=(workload=="integrity" || workload=="trace") ? new[]{Scene.Scroll,Scene.Scroll} :
+                            var scenes=workload=="hint" ? new Scene[0] : (workload=="integrity" || workload=="trace") ? new[]{Scene.Scroll,Scene.Scroll} :
                                 workload=="quick" ? new[]{Scene.Scroll,Scene.Scroll,Scene.Redraw} :
                                 workload=="scroll60" ? new[]{Scene.Scroll} :
                                 workload=="motion" && v18 ? new[]{Scene.Scroll,Scene.Scroll,Scene.Stress,Scene.Redraw} :
                                 workload=="motion" ? new[]{Scene.Scroll,Scene.Stress,Scene.Redraw} :
                                 (workload=="input" || workload=="quickinput") ? new[]{Scene.Typing,Scene.Click} : clicksOnly ? new[]{Scene.Click} : mixed ? new[]{Scene.Editing,Scene.Scroll} : new[]{Scene.Typing,Scene.Editing,Scene.Scroll,Scene.Stress};
                             if(audio!=null) audio.Wait();
+                            if(workload=="hint") CheckHint(desktop.Window,view,observer,secondary);
                             int scrollCount=0;
                             foreach(var scene in scenes) {
                                 int rate=scene==Scene.Scroll && (++scrollCount==2 || workload=="scroll60") ? 60 : 30;
