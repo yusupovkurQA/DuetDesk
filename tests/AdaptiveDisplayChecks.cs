@@ -210,6 +210,7 @@ internal static class AdaptiveDisplayChecks
         }
     }
 
+    [STAThread]
     static int Main(string[] args)
     {
         try {
@@ -218,7 +219,7 @@ internal static class AdaptiveDisplayChecks
             if(app.GetName().Version>=new Version(1,5))InstalledViewerChecks.PrivateDesktop(()=>Viewer(app,true));
             if(app.GetName().Version>=new Version(1,9))InstalledViewerChecks.PrivateDesktop(()=>ShareWindow(app));
             if(app.GetName().Version>=new Version(1,9) && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")=="github-hosted")
-                InstalledViewerChecks.PrivateDesktop(()=>ClipboardRoundTrip(app));
+                ClipboardRoundTrip(app);
             if(args.Length>1) {
                 if(Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted" ||
                    Environment.GetEnvironmentVariable("RUNNER_OS")!="Windows") throw new Exception("Host capture needs a disposable Windows runner");
