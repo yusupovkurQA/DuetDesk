@@ -63,10 +63,10 @@ internal static class AdaptiveDisplayChecks
         }
     }
 
-    static void Keyframe(BinaryWriter writer, int index, Size size)
+    static void Keyframe(BinaryWriter writer, int index, Size size, int sequence = 1)
     {
         byte[] jpeg=Pattern(size);
-        writer.Write((byte)2); writer.Write((byte)index); writer.Write(1);
+        writer.Write((byte)2); writer.Write((byte)index); writer.Write(sequence);
         writer.Write(size.Width); writer.Write(size.Height);
         writer.Write(0); writer.Write(0); writer.Write(size.Width); writer.Write(size.Height);
         writer.Write(jpeg.Length); writer.Write(jpeg); writer.Flush();
@@ -216,6 +216,7 @@ internal static class AdaptiveDisplayChecks
             var app=Assembly.LoadFrom(Path.GetFullPath(args[0]));
             InstalledViewerChecks.PrivateDesktop(()=>Viewer(app,false));
             if(app.GetName().Version>=new Version(1,5))InstalledViewerChecks.PrivateDesktop(()=>Viewer(app,true));
+            if(app.GetName().Version>=new Version(1,9))InstalledViewerChecks.PrivateDesktop(()=>ShareWindow(app));
             if(args.Length>1) {
                 if(Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted" ||
                    Environment.GetEnvironmentVariable("RUNNER_OS")!="Windows") throw new Exception("Host capture needs a disposable Windows runner");
@@ -225,6 +226,57 @@ internal static class AdaptiveDisplayChecks
             }
             return 0;
         } catch(Exception e) { Console.Error.WriteLine(e);return 1; }
+    }
+
+    static void ShareWindow(Assembly app)
+    {
+        Type wire=app.GetType("DuetDesk.Wire",true), type=app.GetType("DuetDesk.ViewerSession",true);
+        var local = new[] { Screen.PrimaryScreen.Bounds, new Rectangle(7680,0,3840,2160) };
+        var log = new InputLog();
+        string info = "";
+        var listener = new TcpListener(IPAddress.Loopback,0);
+        listener.Start();
+        using(var sendNext = new ManualResetEvent(false))
+        using(var cert=(X509Certificate2)Call(wire,null,"NewHostCertificate"))
+        using(var session=(IDisposable)Activator.CreateInstance(type,Methods,null,
+            new object[]{new Action<string>(s=>info=s),new Func<Rectangle[]>(()=>local)},null)) {
+            type.GetProperty("ShareWindow",Methods).SetValue(session,true,null);
+            type.GetProperty("ResolutionLimit",Methods).SetValue(session,new Size(640,480),null);
+            int port=((IPEndPoint)listener.LocalEndpoint).Port;
+            var peer=new Thread(delegate() {
+                try {
+                    using(var tcp=listener.AcceptTcpClient())
+                    using(var tls=(SslStream)Call(wire,null,"ServerAuthenticate",tcp,cert)) {
+                        foreach(string expected in new[]{"DUET4","632911","1"})
+                            Check((string)Call(wire,null,"ReadText",tls,32)==expected,"Unexpected share handshake");
+                        var reader=new BinaryReader(tls);
+                        int w=reader.ReadInt32(),h=reader.ReadInt32();
+                        Check(w<=640 && h<=480,"Sharing preset was ignored");
+                        Call(wire,null,"WriteText",tls,"OK");
+                        var writer=new BinaryWriter(tls);
+                        writer.Write(1); writer.Write(w); writer.Write(h);
+                        Keyframe(writer,0,new Size(w,h));
+                        Check(sendNext.WaitOne(8000),"Missing PC switch");
+                        Keyframe(writer,0,new Size(w,h),2);
+                        while(true) log.Add(reader);
+                    }
+                } catch(EndOfStreamException) { }
+                catch(Exception e) { log.Error=e; }
+            }){IsBackground=true};
+            peer.Start();
+            try {
+                Call(type,session,"Start","127.0.0.1",port,"632911",(string)Call(wire,null,"Fingerprint",cert),2);
+                Wait(()=>Application.OpenForms.Cast<Form>().Any(f=>f.GetType().Name=="MonitorWindow"),"Share window did not appear. "+info);
+                var window=Application.OpenForms.Cast<Form>().Single(f=>f.GetType().Name=="MonitorWindow");
+                var handle=window.Handle;
+                Check(window.ShowInTaskbar && window.FormBorderStyle==FormBorderStyle.Sizable,"Share window is not a normal window");
+                Call(type,session,"Toggle");
+                sendNext.Set();
+                Wait(()=>log.Has(13,0,0,0,2),"The second frame did not reach the share window while PC input was active. "+info);
+                Check(window.Visible && window.Handle==handle && !log.Has(14,0,0,0,0),"Switching to the PC interrupted the shared window");
+                Console.WriteLine("SHARE WINDOW PASS: one bounded desktop, same visible window and fresh video after switching input to the PC");
+            } finally { sendNext.Set();Call(type,session,"Stop");listener.Stop();peer.Join(3000); }
+        }
     }
 
     static void Host(Assembly app,int screens)
