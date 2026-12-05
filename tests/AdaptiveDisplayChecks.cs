@@ -217,6 +217,8 @@ internal static class AdaptiveDisplayChecks
             InstalledViewerChecks.PrivateDesktop(()=>Viewer(app,false));
             if(app.GetName().Version>=new Version(1,5))InstalledViewerChecks.PrivateDesktop(()=>Viewer(app,true));
             if(app.GetName().Version>=new Version(1,9))InstalledViewerChecks.PrivateDesktop(()=>ShareWindow(app));
+            if(app.GetName().Version>=new Version(1,9) && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")=="github-hosted")
+                InstalledViewerChecks.PrivateDesktop(()=>ClipboardRoundTrip(app));
             if(args.Length>1) {
                 if(Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted" ||
                    Environment.GetEnvironmentVariable("RUNNER_OS")!="Windows") throw new Exception("Host capture needs a disposable Windows runner");
@@ -226,6 +228,26 @@ internal static class AdaptiveDisplayChecks
             }
             return 0;
         } catch(Exception e) { Console.Error.WriteLine(e);return 1; }
+    }
+
+    static void ClipboardRoundTrip(Assembly app)
+    {
+        var type = app.GetType("DuetDesk.ClipboardImages",true);
+        using(var original=new Bitmap(85,57))
+        using(var paint=Graphics.FromImage(original)) {
+            paint.Clear(Color.DarkMagenta);
+            paint.FillRectangle(Brushes.Cyan,35,5,40,40);
+            Clipboard.SetImage(original);
+            byte[] png=(byte[])Call(type,null,"ReadLocal");
+            Check(png!=null && png.Length>33,"Windows bitmap was not read as PNG");
+            Clipboard.Clear();
+            string status=(string)Call(type,null,"WriteLocal",png);
+            using(var pasted=Clipboard.GetImage() as Bitmap)
+                Check(pasted!=null && pasted.Size==original.Size && pasted.GetPixel(2,2)==Color.FromArgb(Color.DarkMagenta.ToArgb()) &&
+                    pasted.GetPixel(40,20)==Color.FromArgb(Color.Cyan.ToArgb()),"The Windows clipboard did not retain the pasted bitmap. "+status);
+            Clipboard.Clear();
+            Console.WriteLine("CLIPBOARD PASS: Windows bitmap copied, encoded, persisted and pasted with both colors intact");
+        }
     }
 
     static void ShareWindow(Assembly app)

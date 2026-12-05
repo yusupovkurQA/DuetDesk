@@ -38,7 +38,8 @@ internal static class InstalledViewerChecks
     internal static void CheckSingleHostButton(string path)
     {
         var type=Assembly.LoadFrom(path).GetType("DuetDesk.ControlWindow",true);
-        using(var window=(Form)Activator.CreateInstance(type,true)) {
+        var startup=type.GetConstructor(Instance,null,new[]{typeof(bool)},null);
+        using(var window=(Form)(startup==null ? Activator.CreateInstance(type,true) : startup.Invoke(new object[]{false}))) {
             Exception failure=null;
             window.Shown += delegate {window.BeginInvoke(new MethodInvoker(delegate {
               try {

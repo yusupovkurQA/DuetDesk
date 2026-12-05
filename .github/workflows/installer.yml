@@ -38,6 +38,17 @@ jobs:
           if ($LASTEXITCODE) {throw 'Could not download release'}
           $expected = ((Get-Content "$env:RUNNER_TEMP/SHA256SUMS.txt" -Raw).Trim() -split '\s+')[0]
           if ((Get-FileHash "$env:RUNNER_TEMP/DuetDesk-Setup-x64.msi").Hash -ne $expected) { throw 'Checksum mismatch' }
+      - name: Exercise the share window and image clipboard from the package
+        if: inputs.tag == 'v1.9.0'
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'DuetDesk-Setup-x64.msi'
+          $payload = Join-Path $env:RUNNER_TEMP 'DuetDesk-share-payload'
+          $extract = Start-Process msiexec.exe -ArgumentList "/a `"$package`" /qn TARGETDIR=`"$payload`"" -Wait -PassThru
+          if ($extract.ExitCode -ne 0) { throw 'Administrative extraction failed.' }
+          $exe = Get-ChildItem -LiteralPath $payload -Recurse -Filter 'DuetDesk.exe' | Select-Object -First 1
+          if (-not $exe) { throw 'Missing DuetDesk.exe in administrative image.' }
+          ./tests/Test-AdaptiveDisplay.ps1 -CurrentExe $exe.FullName
       - name: Install, start and uninstall on a disposable Windows VM
         shell: pwsh
         env:
